@@ -378,21 +378,22 @@ function App() {
         ? await parseNnPdf(bytes)
         : parseRaboCsv(decodeBankCsv(bytes));
       const existing = new Set(transactions.map((t) => t.id));
-      const existingDates = transactions.map((t) => t.date).sort();
       const importedDates = parsed.map((t) => t.date).sort();
       let continuityWarning = "";
-      if (existingDates.length && importedDates.length) {
-        const latestExisting = existingDates[existingDates.length - 1];
-        const earliestImported = importedDates[0];
-        const existingTime = Date.parse(`${latestExisting}T00:00:00Z`);
-        const importedTime = Date.parse(`${earliestImported}T00:00:00Z`);
-        if (importedTime > existingTime) {
-          const missingDays =
-            Math.round((importedTime - existingTime) / 86_400_000) - 1;
-          if (missingDays > 0) {
-            continuityWarning = ` Let op: de nieuwe data sluit niet direct aan. De laatste bestaande transactie is van ${latestExisting} en de eerste nieuwe van ${earliestImported}; er zit ${missingDays} ${missingDays === 1 ? "dag" : "dagen"} tussen.`;
-          }
-        }
+      const source = isPdf
+        ? "Nationale-Nederlanden PDF"
+        : "Rabobank CSV";
+      const previousImportEnd = importHistory
+        .filter((entry) => entry.source === source && entry.periodEnd)
+        .sort((a, b) => b.importedAt.localeCompare(a.importedAt))[0]
+        ?.periodEnd;
+      const earliestImported = importedDates[0];
+      if (
+        previousImportEnd &&
+        earliestImported &&
+        earliestImported > previousImportEnd
+      ) {
+        continuityWarning = ` Let op: deze import begint op ${date(earliestImported)}, na de vorige import (${date(previousImportEnd)}). Stel de export in vanaf ${date(previousImportEnd)} om geen transacties over te slaan.`;
       }
       const fresh = parsed
         .filter((t) => !existing.has(t.id))
@@ -417,7 +418,7 @@ function App() {
       const historyEntry: ImportHistoryEntry = {
         id: uid("import"),
         importedAt: new Date().toISOString(),
-        source: isPdf ? "Nationale-Nederlanden PDF" : "Rabobank CSV",
+        source,
         periodStart: sortedImportedDates[0] ?? null,
         periodEnd: sortedImportedDates[sortedImportedDates.length - 1] ?? null,
         parsedCount: parsed.length,
