@@ -116,3 +116,14 @@ export async function replaceAll(data: {
     tx.onerror = () => reject(tx.error);
   });
 }
+
+export async function saveBankImport(rows: Transaction[], history: ImportHistoryEntry) {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(["transactions","importHistory"],"readwrite");
+    for (const row of rows) tx.objectStore("transactions").add(row);
+    tx.objectStore("importHistory").add(history);
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+}

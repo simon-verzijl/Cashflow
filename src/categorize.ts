@@ -18,11 +18,13 @@ const patternCache = new Map<
   string,
   { search: string; expression: RegExp | null }
 >();
+// Preserve case-sensitive escapes such as \D and \S while ignoring letter case.
+const regexSource = (pattern:string) => pattern.trim().normalize("NFD").replace(/[\u0300-\u036f]/g,"");
 export function isValidPattern(pattern: string, regex = true) {
-  const search = norm(pattern);
+  const search = regexSource(pattern);
   if (!regex || !hasRegexOperators(search)) return true;
   try {
-    new RegExp(search);
+    new RegExp(search,"i");
     return true;
   } catch {
     return false;
@@ -37,7 +39,7 @@ const matchesPattern = (text: string, pattern: string, regex = false) => {
     let expression: RegExp | null = null;
     if (regex) {
       try {
-        expression = new RegExp(search);
+        expression = new RegExp(regexSource(pattern),"i");
       } catch {
         /* use text match below */
       }

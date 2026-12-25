@@ -30,13 +30,14 @@ function linesFromItems(items: PdfTextItem[]): PdfLine[] {
 export async function parseNnPdf(bytes: ArrayBuffer): Promise<Transaction[]> {
   const document = await getDocument({ data: new Uint8Array(bytes) }).promise
   const result: Transaction[] = []
+  let ownIban = ''
   let current: { date: string; counterparty: string; type: string; amount: number; description: string; iban: string } | null = null
   let descriptionParts: string[] = []
   let inDescription = false
   const finish = () => {
     if (!current) return
     const description = descriptionParts.join(' ').replace(/^Omschrijving:\s*/i, '').trim() || current.counterparty
-    const raw = { bron: 'Nationale-Nederlanden PDF', type: current.type }
+    const raw = { bron: 'Nationale-Nederlanden PDF', type: current.type, IBAN: ownIban }
     result.push({ id: ['nn-pdf', current.date, current.amount, current.counterparty, current.iban, description].join('|'), date: current.date, bookingDate: current.date, amount: current.amount, balance: null, currency: 'EUR', counterpartyIban: current.iban, counterparty: current.counterparty, description, code: current.type, raw, categoryId: null, suggestedCategoryId: null, suggestionSource: 'onbekend', status: 'pending', direction: current.amount >= 0 ? 'income' : 'expense' })
     current = null
     descriptionParts = []
@@ -45,7 +46,17 @@ export async function parseNnPdf(bytes: ArrayBuffer): Promise<Transaction[]> {
   for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
     const page = await document.getPage(pageNumber)
     const content = await page.getTextContent()
-    for (const line of linesFromItems(content.items as PdfTextItem[])) {
+    const lines = linesFromItems(content.items as PdfTextItem[])
+    if (pageNumber === 1) {
+      const firstBooking = lines.findIndex(line =>
+        line.items.some(item => item.transform[4] < 125 && datePattern.test(item.str.trim())) &&
+        line.items.some(item => item.transform[4] > 470 && amountPattern.test(item.str.trim())))
+      const header = lines.slice(0, firstBooking < 0 ? lines.length : firstBooking)
+        .map(line => line.text).join('').replace(/\s/g, '').toUpperCase()
+      const accounts = [...new Set(header.match(/NL\d{2}NNBA\d{10}/g))]
+      if (accounts.length === 1) ownIban = accounts[0]
+    }
+    for (const line of lines) {
       const dateItem = line.items.find(item => item.transform[4] < 125 && datePattern.test(item.str.trim()))
       const amountItem = line.items.find(item => item.transform[4] > 470 && amountPattern.test(item.str.trim()))
       if (dateItem && amountItem) {

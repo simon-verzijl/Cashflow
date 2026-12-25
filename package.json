@@ -1,7 +1,7 @@
 {
   "name": "cashflow-nl",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.47",
   "description": "Lokale financiële administratie voor banktransacties.",
   "author": "Cashflow",
   "type": "module",
@@ -41,6 +41,30 @@
       "target": [
         "dmg",
         "zip"
+      ]
+    },
+    "dmg": {
+      "title": "${productName} v${version}",
+      "artifactName": "${productName}-${version}.${ext}",
+      "backgroundColor": "#e8f0eb",
+      "iconSize": 96,
+      "iconTextSize": 12,
+      "window": {
+        "width": 540,
+        "height": 380
+      },
+      "contents": [
+        {
+          "x": 130,
+          "y": 130,
+          "type": "file"
+        },
+        {
+          "x": 410,
+          "y": 130,
+          "type": "link",
+          "path": "/Applications"
+        }
       ]
     }
   }

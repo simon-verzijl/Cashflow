@@ -47,10 +47,12 @@ export interface Rule {
 export interface ImportHistoryEntry {
   id: string;
   importedAt: string;
-  source: "Rabobank CSV" | "Nationale-Nederlanden PDF";
+  source: "Rabobank API" | "Rabobank CSV" | "Nationale-Nederlanden PDF";
   periodStart: string | null;
   periodEnd: string | null;
   parsedCount: number;
   addedCount: number;
   duplicateCount: number;
+  syncMode?: "Handmatig" | "Automatisch" | "Bij koppelen";
+  addedIds?: string[];
 }

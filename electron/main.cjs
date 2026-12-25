@@ -1,5 +1,14 @@
-const { app, BrowserWindow, Menu, shell } = require("electron");
+const { app, BrowserWindow, Menu, ipcMain } = require("electron");
+const fs = require("node:fs");
 const path = require("node:path");
+
+ipcMain.handle("cashflow-save-backup", (_event, contents, filename) => {
+  if (typeof contents !== "string" || typeof filename !== "string") throw new Error("Ongeldige backup");
+  const safeName = filename.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const target = path.join(app.getPath("downloads"), safeName);
+  fs.writeFileSync(target, contents, {encoding:"utf8", mode:0o600});
+  return target;
+});
 
 function createWindow() {
   const window = new BrowserWindow({
@@ -11,6 +20,7 @@ function createWindow() {
     backgroundColor: "#111a17",
     show: false,
     webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -18,16 +28,15 @@ function createWindow() {
   });
 
   window.once("ready-to-show", () => window.show());
-  window.webContents.setWindowOpenHandler(({ url }) => {
-    if (url === "https://chatgpt.com/" || url === "https://chat.openai.com/") {
-      void shell.openExternal(url);
-    }
-    return { action: "deny" };
-  });
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  require("./access.cjs")(window);
+  require("./rabobank.cjs")(window);
+  window.webContents.on("will-navigate", event => event.preventDefault());
   window.loadFile(path.join(__dirname, "..", "dist", "index.html"));
 }
 
-app.whenReady().then(() => {
+if (!app.requestSingleInstanceLock()) app.quit();
+else app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   createWindow();
 

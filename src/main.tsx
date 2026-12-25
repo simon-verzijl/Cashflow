@@ -1,3 +1,6 @@
+import {execute, type Command} from "./commands";
+import { ownIban, uniqueBookings, type BankState } from "./rabobank";
+import { saveBankImport } from "./storage";
 import React, {
   useDeferredValue,
   useEffect,
@@ -33,12 +36,92 @@ const money = new Intl.NumberFormat("nl-NL", {
   style: "currency",
   currency: "EUR",
 });
+const pieWedgePath = (startAngle: number, endAngle: number, radius: number) => {
+  const point = (angle: number) => {
+    const radians = (angle * Math.PI) / 180;
+    return {
+      x: 120 + radius * Math.cos(radians),
+      y: 120 + radius * Math.sin(radians),
+    };
+  };
+  const start = point(startAngle);
+  const end = point(endAngle);
+  const largeArc = endAngle - startAngle > 180 ? 1 : 0;
+  return `M 120 120 L ${start.x} ${start.y} A ${radius} ${radius} 0 ${largeArc} 1 ${end.x} ${end.y} Z`;
+};
+const pieChartPalette = [
+  "#2563eb", "#e11d48", "#7c3aed", "#0891b2", "#ea580c", "#c026d3",
+  "#16a34a", "#d97706", "#4f46e5", "#0f766e", "#db2777", "#65a30d",
+];
 const date = (s: string) =>
   new Intl.DateTimeFormat("nl-NL", {
     day: "2-digit",
     month: "short",
     year: "numeric",
   }).format(new Date(`${s}T12:00:00`));
+const fractionalMonthsInRange = (start: string, end: string) => {
+  const from = new Date(`${start}T12:00:00`);
+  const through = new Date(`${end}T12:00:00`);
+  if (!Number.isFinite(from.getTime()) || !Number.isFinite(through.getTime()) || through < from)
+    return 0;
+
+  let months = 0;
+  const cursor = new Date(from.getFullYear(), from.getMonth(), 1, 12);
+  while (
+    cursor.getFullYear() < through.getFullYear() ||
+    (cursor.getFullYear() === through.getFullYear() &&
+      cursor.getMonth() <= through.getMonth())
+  ) {
+    const year = cursor.getFullYear();
+    const month = cursor.getMonth();
+    const daysInMonth = new Date(year, month + 1, 0).getDate();
+    const firstDay =
+      year === from.getFullYear() && month === from.getMonth()
+        ? from.getDate()
+        : 1;
+    const lastDay =
+      year === through.getFullYear() && month === through.getMonth()
+        ? through.getDate()
+        : daysInMonth;
+    months += Math.max(0, lastDay - firstDay + 1) / daysInMonth;
+    cursor.setMonth(cursor.getMonth() + 1);
+  }
+  return months;
+};
+function transactionTime(t: Transaction) {
+  const match = /(?:^|[^\d:])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?![\d:])/.exec(t.description);
+  if (!match) return "";
+  return match[1].padStart(2, "0") + ":" + match[2] + (match[3] ? ":" + match[3] : "");
+}
+function SyncSummary({entry,transactions,categories}:{
+  entry:ImportHistoryEntry; transactions:Transaction[]; categories:Category[];
+}) {
+  const rows=useMemo(()=>{
+    const ids=new Set(entry.addedIds);
+    if(!ids.size) return [];
+    return transactions.filter(t=>ids.has(t.id)).sort((a,b)=>
+      b.date.localeCompare(a.date)||transactionTime(b).localeCompare(transactionTime(a)));
+  },[entry,transactions]);
+  const names=new Map(categories.map(c=>[c.id,c.name]));
+  return <details className="notice sync-summary">
+    <summary>
+      <strong>Laatste Rabobank-sync · {importDateTime(entry.importedAt)}</strong>
+      {entry.syncMode && " · "+entry.syncMode} · {entry.addedCount===1?"1 nieuwe transactie":entry.addedCount+" nieuwe transacties"} · {entry.duplicateCount} dubbelen overgeslagen
+    </summary>
+    {rows.length>0 && <div className="sync-list">
+      <table className="import-history-table">
+        <thead><tr><th>Datum</th><th>Transactie</th><th>Categorie</th><th>Bedrag</th></tr></thead>
+        <tbody>{rows.map(t=><tr key={t.id}>
+          <td>{date(t.date)} {transactionTime(t)}</td>
+          <td><strong>{t.counterparty || "Onbekende tegenpartij"}</strong><div className="muted">{t.description}</div></td>
+          <td>{t.categoryId && names.get(t.categoryId) || (t.status==="pending"?"Te beoordelen":"Niet gecategoriseerd")}</td>
+          <td>{money.format(t.amount)}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>}
+    {rows.length<entry.addedCount && <p>{entry.addedIds?"Niet alle transacties zijn nog beschikbaar.":"Bij deze eerdere sync zijn alleen aantallen opgeslagen."}</p>}
+  </details>;
+}
 const importDateTime = (s: string) =>
   new Intl.DateTimeFormat("nl-NL", {
     dateStyle: "medium",
@@ -142,6 +225,19 @@ function DateFilterInput({
   );
 }
 
+declare global {
+  interface Window {
+    cashflowCommands?: {listen:(handler:(command:Command)=>Promise<unknown>)=>()=>void};
+    cashflowAccess?: {
+      log:(limit:number)=>void;
+      clearLog:()=>Promise<void>;
+      watch:(handle:(count:number,rows?:{at:number;tool:string;args?:unknown}[])=>void)=>()=>void;
+      update: (data: unknown) => void;
+      saveBackup?: (contents: string, filename: string) => Promise<string>;
+    };
+  }
+}
+
 function App() {
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -157,49 +253,110 @@ function App() {
   >("overzicht");
   const [busy, setBusy] = useState(false);
   const [importHistory, setImportHistory] = useState<ImportHistoryEntry[]>([]);
+  const lastBankImport=importHistory.find(entry=>entry.source==="Rabobank API");
   const [notice, setNotice] = useState("");
   const [darkMode, setDarkMode] = useState(
     () => localStorage.getItem("cashflow-dark-mode") === "true",
   );
   const [reviewQuery, setReviewQuery] = useState("");
   const [focusRuleId, setFocusRuleId] = useState<string | null>(null);
-  const [start, setStart] = useState(shiftMonths(iso(new Date()), -11));
-  const [end, setEnd] = useState(iso(new Date()));
-  const [domainStart, setDomainStart] = useState(
-    shiftMonths(iso(new Date()), -11),
-  );
-  const [domainEnd, setDomainEnd] = useState(iso(new Date()));
+  const currentMonth = iso(new Date()).slice(0, 7);
+  const currentYear = String(new Date().getFullYear());
+  const initialRangeStart = `${currentYear}-01-01`;
+  const initialRangeEnd = monthEnd(currentMonth);
+  const [start, setStart] = useState(initialRangeStart);
+  const [end, setEnd] = useState(initialRangeEnd);
+  const [domainStart, setDomainStart] = useState(initialRangeStart);
+  const [domainEnd, setDomainEnd] = useState(initialRangeEnd);
   const dateRangeFollowsData = useRef(true);
-  const [chartCat, setChartCat] = useState("all");
-  const [zoom, setZoom] = useState<[number, number] | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [bulkCat, setBulkCat] = useState("");
-  const downloadBackup = async () => {
+  const [share, setShareEnabled] = useState(() =>
+    Boolean(window.cashflowAccess) && localStorage.getItem("cashflow-codex-access") !== "false" &&
+      localStorage.getItem("cashflow-codex-write")==="yes"
+  );
+  const [callCount,setCallCount]=useState(0);
+  const [calls,setCalls]=useState<{at:number;tool:string;args?:unknown}[]>([]);
+  const [limit,setLimit]=useState(0);
+  const logDialog=useRef<HTMLDialogElement>(null);
+  const [clearStatus,setClearStatus]=useState<"idle"|"confirm"|"busy"|"error">("idle");
+  async function clearLog(){
+    if(!window.cashflowAccess || clearStatus!=="confirm")return;
+    setClearStatus("busy");
+    try {
+      await window.cashflowAccess.clearLog();
+      setLimit(n=>n ? 100 : 0);
+      setClearStatus("idle");
+    } catch { setClearStatus("error"); }
+  }
+  useEffect(()=>{
+    const api=window.cashflowAccess;
+    if(!api)return;
+    const stop=api.watch((count,rows)=>{
+      setCallCount(count);
+      if(rows)setCalls(rows);
+      else if(limit)api.log(limit);
+    });
+    api.log(limit);
+    return stop;
+  },[limit]);
+  const executing=useRef(false);
+  React.useLayoutEffect(()=>{
+    if(!share||!hydrated)return;
+    return window.cashflowCommands?.listen(async command=>{
+      if(busy||executing.current)return {error:"Cashflow is bezig. Probeer opnieuw."};
+      executing.current=true;
+      try {
+        const result=await execute(command,{transactions,categories,rules,setTransactions,setCategories,setRules,write:share,saveBackup:createBackupFile});
+        if(command.tool==="bevestigen"||command.tool==="regel_verwijderen"||command.tool.endsWith("_toevoegen")||command.tool.endsWith("_wijzigen"))
+          setNotice("Wijzigingen van Codex opgeslagen.");
+        return result;
+      } catch(e) {
+        return {error:e instanceof Error?e.message:"Actie mislukt."};
+      } finally {executing.current=false;}
+    });
+  },[share,hydrated,busy,transactions,categories,rules]);
+  const setShare = (enabled: boolean) => {
+    if(enabled && !window.confirm("MCP-toegang inschakelen? Codex en andere lokale processen onder je Mac-account kunnen financiële gegevens lezen en wijzigen. Codex kan gegevens naar het AI-model sturen."))return;
+    localStorage.setItem("cashflow-codex-write",enabled?"yes":"no");
+    setShareEnabled(enabled);
+    localStorage.setItem("cashflow-codex-access", String(enabled));
+  };
+  useEffect(() => {
+    if (!window.cashflowAccess || !hydrated) return;
+    if (!share) return window.cashflowAccess.update(null);
+    const byId = new Map(categories.map(c => [c.id, c]));
+    window.cashflowAccess.update({
+      history: importHistory.slice(0, 20).map(({addedIds,...summary})=>summary),
+      transactions: transactions.map(t => {
+        const category = t.categoryId ? byId.get(t.categoryId) : undefined;
+        return {
+          id: t.id, status: t.status, counterpartyIban: t.counterpartyIban,
+          date: t.date, amount: t.amount, currency: t.currency,
+          counterparty: t.counterparty, description: t.description,
+          category: category?.name ?? "Niet gecategoriseerd",
+          excluded: !!category?.excludeFromSummary,
+        };
+      }),
+    });
+  }, [share, hydrated, transactions, categories, importHistory]);
+  const createBackupFile = async () => {
     const data = await loadAll();
     const history = await loadImportHistory();
-    const blob = new Blob(
-      [
-        JSON.stringify(
-          {
-            version: 1,
-            exportedAt: new Date().toISOString(),
-            ...data,
-            importHistory: history,
-          },
-          null,
-          2,
-        ),
-      ],
-      { type: "application/json" },
-    );
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `cashflow-backup-${iso(new Date())}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
-    localStorage.setItem("cashflow-last-backup", new Date().toISOString());
-    setNotice("Backup opgeslagen als JSON-bestand.");
+    const exportedAt = new Date().toISOString();
+    const contents = JSON.stringify({version:1, exportedAt, ...data, importHistory:history}, null, 2);
+    const filename = `cashflow-backup-${iso(new Date())}.json`;
+    if (window.cashflowAccess?.saveBackup) {
+      const target = await window.cashflowAccess.saveBackup(contents, filename);
+      localStorage.setItem("cashflow-last-backup", exportedAt);
+      localStorage.setItem("cashflow-last-auto-backup-date", iso(new Date()));
+      return target;
+    }
+    throw new Error("Backupfunctie is niet beschikbaar.");
+  };
+  const downloadBackup = async () => {
+    await createBackupFile();
+    setNotice("Backup opgeslagen in de Downloads-map.");
   };
   const restoreBackup = async (file: File) => {
     try {
@@ -317,11 +474,18 @@ function App() {
         const sortedDates = x.transactions.map((t) => t.date).sort();
         const latest = sortedDates[sortedDates.length - 1];
         const earliest = sortedDates[0];
-      setEnd(latest);
-      setStart(earliest);
-      setDomainEnd(latest);
-      setDomainStart(earliest);
-      dateRangeFollowsData.current = true;
+        const firstMonth = earliest.slice(0, 7);
+        const lastMonth = latest.slice(0, 7);
+        const currentYearStart = `${new Date().getFullYear()}-01`;
+        const selectedEndMonth =
+          lastMonth >= currentYearStart && lastMonth < currentMonth
+            ? lastMonth
+            : currentMonth;
+        setStart(`${currentYearStart}-01`);
+        setEnd(monthEnd(selectedEndMonth));
+        setDomainEnd(monthEnd(lastMonth));
+        setDomainStart(monthStart(firstMonth));
+        dateRangeFollowsData.current = false;
       }
       setHydrated(true);
     });
@@ -349,6 +513,21 @@ function App() {
         "Maak een backup van je lokale gegevens; de laatste backup is ouder dan 30 dagen of ontbreekt.",
       );
   }, [hydrated, transactions.length]);
+  useEffect(() => {
+    if (!hydrated || !transactions.length) return;
+    let active = true;
+    const checkDailyBackup = async () => {
+      const today = iso(new Date());
+      if (localStorage.getItem("cashflow-last-auto-backup-date") === today) return;
+      try {
+        await createBackupFile();
+        if (active) setNotice("Dagelijkse backup opgeslagen in de Downloads-map.");
+      } catch { /* handmatige backup blijft beschikbaar */ }
+    };
+    void checkDailyBackup();
+    const timer = window.setInterval(checkDailyBackup, 15 * 60 * 1000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [hydrated, transactions.length]);
   const filtered = useMemo(
     () => transactions.filter((t) => t.date >= start && t.date <= end),
     [transactions, start, end],
@@ -369,6 +548,100 @@ function App() {
   );
   const uncategorizedCount = filtered.filter((t) => !t.categoryId).length;
   const pending = transactions.filter((t) => t.status === "pending");
+  const [bank,setBank] = useState<BankState>({});
+  const [automatic,setAutomatic] = useState(() => localStorage.getItem("rabo-auto")==="yes");
+  const [lastSync,setLastSync] = useState(localStorage.getItem("rabo-last"));
+  const [syncPrompt,setSyncPrompt] = useState(false);
+  const [bankError,setBankError] = useState("");
+  const latest = useRef({transactions,categories,rules});
+  latest.current={transactions,categories,rules};
+  const syncing=useRef(false);
+  useEffect(()=>{
+    if(window.rabobank) window.rabobank.call("status").then(setBank);
+  },[]);
+  const bankAction = async (command:"connect"|"disconnect"|"sync"|"manual-sync") => {
+    if (!window.rabobank || busy || syncing.current || !hydrated) return;
+    syncing.current=true;
+    setBusy(true);
+    setBankError("");
+    try {
+      if(command==="connect" || command==="disconnect"){
+        const result=await window.rabobank.call(command);
+        if(result.error) throw Error(result.error);
+        setBank(result);
+        if(command==="disconnect"){
+          localStorage.removeItem("rabo-last");
+          localStorage.removeItem("rabo-auto-attempt");
+          localStorage.removeItem("rabo-auto");
+          setAutomatic(false);
+          setLastSync(null);
+        }
+        if(!result.accounts?.length) return;
+      }
+      const since:Record<string,string>={};
+      for(const row of latest.current.transactions){
+        const iban=ownIban(row);
+        if(iban && row.date>(since[iban]||"")) since[iban]=row.date;
+      }
+      const manual=command==="manual-sync";
+      if(!manual) localStorage.setItem("rabo-auto-attempt",String(Date.now()));
+      const {batches,error}=await window.rabobank.call(manual?"manual-sync":"sync",since);
+      if(!batches?.length) throw Error(error || "Geen rekening beschikbaar.");
+      const parsed=batches.flatMap(b=>b.rows);
+      const current=latest.current;
+      const fresh=uniqueBookings(current.transactions,parsed).map((t):Transaction=>{
+        const s=suggest(t,current.categories.length?current.categories:defaultCategories,current.rules);
+        return {...t,categoryId:s.id,suggestedCategoryId:s.id,suggestionSource:s.source,status:s.source==="regel"?"confirmed":"pending"};
+      });
+      const entry:ImportHistoryEntry={
+        id:uid("import"),source:"Rabobank API",importedAt:new Date().toISOString(),
+        periodStart:batches.map(b=>b.start).sort()[0],periodEnd:batches[0].today,
+        parsedCount:parsed.length,addedCount:fresh.length,duplicateCount:parsed.length-fresh.length,
+        syncMode:manual?"Handmatig":command==="connect"?"Bij koppelen":"Automatisch",
+        addedIds:fresh.map(t=>t.id)
+      };
+      await saveBankImport(fresh,entry);
+      setTransactions(rows=>[...rows,...fresh]);
+      setImportHistory(history=>[entry,...history]);
+      if(fresh.length){
+        const dates=[...current.transactions,...fresh].map(t=>t.date).sort();
+        const first=monthStart(dates[0].slice(0,7));
+        const last=monthEnd(dates[dates.length-1].slice(0,7));
+        setDomainStart(first);
+        setDomainEnd(last);
+        if(dateRangeFollowsData.current){setStart(first);setEnd(last);}
+        else setEnd(old=>old===domainEnd && old<last ? last : old);
+      }
+      localStorage.setItem("rabo-last",entry.importedAt);
+      setLastSync(entry.importedAt);
+      setSyncPrompt(false);
+      setNotice(old=>batches.some(b=>b.gap)?"Rabobank · Er ontbreken mogelijk oudere transacties. Vul deze aan met CSV.":old.startsWith("Rabobank ·")?"":old);
+    } catch(e) {
+      const message=e instanceof Error?e.message:"Synchronisatie mislukt.";
+      setBankError(message);
+      setNotice("Rabobank · "+message);
+    } finally {syncing.current=false;setBusy(false);}
+  };
+  useEffect(()=>{
+    if(!hydrated || busy || !bank.accounts?.length) return;
+    const check=()=>{
+      const now=Date.now();
+      const previous=Math.max(Date.parse(lastSync || "") || 0,Number(localStorage.getItem("rabo-auto-attempt")) || 0);
+      if(automatic && now-previous>=6*60*60*1000 && (!bank.until || Date.parse(bank.until)>now))
+        void bankAction("sync");
+    };
+    const onOpen=()=>{
+      check();
+      setSyncPrompt(!lastSync || Date.now()-Date.parse(lastSync)>30*60*1000);
+    };
+    onOpen();
+    window.addEventListener("focus",onOpen);
+    const timer=window.setInterval(check,60000);
+    return ()=>{
+      window.clearInterval(timer);
+      window.removeEventListener("focus",onOpen);
+    };
+  },[automatic,hydrated,busy,bank,lastSync,domainEnd]);
   const imported = async (file: File) => {
     setBusy(true);
     try {
@@ -377,7 +650,7 @@ function App() {
       const parsed = isPdf
         ? await parseNnPdf(bytes)
         : parseRaboCsv(decodeBankCsv(bytes));
-      const existing = new Set(transactions.map((t) => t.id));
+
       const importedDates = parsed.map((t) => t.date).sort();
       let continuityWarning = "";
       const source = isPdf
@@ -395,8 +668,7 @@ function App() {
       ) {
         continuityWarning = ` Let op: deze import begint op ${date(earliestImported)}, na de vorige import (${date(previousImportEnd)}). Stel de export in vanaf ${date(previousImportEnd)} om geen transacties over te slaan.`;
       }
-      const fresh = parsed
-        .filter((t) => !existing.has(t.id))
+      const fresh = uniqueBookings(transactions,parsed)
         .map((t) => {
           const s = suggest(
             t,
@@ -431,13 +703,28 @@ function App() {
           b.importedAt.localeCompare(a.importedAt),
         ),
       );
-      setTransactions((x) => [...x, ...fresh]);
-      if (fresh.length && dateRangeFollowsData.current) {
+      const nnIban = isPdf && parsed[0]?.raw.IBAN;
+      if (nnIban) {
+        const ids = new Set(parsed.map(t => t.id));
+        setTransactions(previous => [
+          ...previous.map(t => ids.has(t.id) && !t.raw?.IBAN
+            ? {...t, raw: {...t.raw, IBAN: nnIban}}
+            : t),
+          ...fresh,
+        ]);
+      } else {
+        setTransactions(previous => [...previous, ...fresh]);
+      }
+      if (fresh.length) {
         const allDates = [...transactions, ...fresh].map((t) => t.date).sort();
-        setStart(allDates[0]);
-        setEnd(allDates[allDates.length - 1]);
-        setDomainStart(allDates[0]);
-        setDomainEnd(allDates[allDates.length - 1]);
+        const firstMonth = allDates[0].slice(0, 7);
+        const lastMonth = allDates[allDates.length - 1].slice(0, 7);
+        setDomainStart(monthStart(firstMonth));
+        setDomainEnd(monthEnd(lastMonth));
+        if (dateRangeFollowsData.current) {
+          setStart(monthStart(firstMonth));
+          setEnd(monthEnd(lastMonth));
+        }
       }
       setNotice(
         `${fresh.length} nieuwe transacties geïmporteerd (${parsed.length - fresh.length} dubbelen overgeslagen).${continuityWarning}`,
@@ -473,6 +760,22 @@ function App() {
             }
           : t,
       ),
+    );
+    setSelected([]);
+  };
+  const confirmCategories = (assignments: Record<string, string>) => {
+    setTransactions((xs) =>
+      xs.map((t) => {
+        const categoryId = assignments[t.id];
+        if (!categoryId || categoryId === "__uncategorized__") return t;
+        return {
+          ...t,
+          categoryId,
+          suggestedCategoryId: categoryId,
+          status: "confirmed",
+          suggestionSource: "handmatig",
+        };
+      }),
     );
     setSelected([]);
   };
@@ -531,14 +834,16 @@ function App() {
   };
   const clearAllTransactions = () => {
     const today = iso(new Date());
+    const currentMonth = today.slice(0, 7);
+    const firstMonth = shiftMonths(`${currentMonth}-01`, -11).slice(0, 7);
     setTransactions([]);
     setSelected([]);
     setReviewQuery("");
-    setStart(shiftMonths(today, -11));
-    setEnd(today);
-    setDomainStart(shiftMonths(today, -11));
-    setDomainEnd(today);
-    setZoom(null);
+    setStart(monthStart(firstMonth));
+    setEnd(monthEnd(currentMonth));
+    setDomainStart(monthStart(firstMonth));
+    setDomainEnd(monthEnd(currentMonth));
+    dateRangeFollowsData.current = true;
     setNotice(
       "Alle transacties zijn gewist. Categorieën en automatische regels zijn behouden.",
     );
@@ -562,9 +867,17 @@ function App() {
           title="Naar overzicht"
         >
           <span className="brand-mark">↗</span>
-          <span>Cashflow v1.0</span>
+          <span>Cashflow v1.0.47</span>
         </button>
-        <div className="privacy">● Alleen lokaal opgeslagen</div>
+        {window.cashflowAccess && (
+          <div className="mcp-control">
+            <input type="checkbox" role="switch" aria-label="MCP-toegang voor lezen en wijzigen" checked={share} disabled={!hydrated}
+              onChange={event=>setShare(event.target.checked)}/>
+            <button type="button" aria-haspopup="dialog" onClick={()=>{setLimit(100);logDialog.current?.showModal()}}>
+              MCP-toegang <strong>{callCount.toLocaleString("nl-NL")}</strong>
+            </button>
+          </div>
+        )}
         <button
           className="theme-toggle"
           onClick={() => setDarkMode((value) => !value)}
@@ -580,6 +893,45 @@ function App() {
         </button>
       </header>
       <main>
+        <dialog ref={logDialog} className="mcp-dialog" aria-labelledby="mcp-title" onClose={()=>{setLimit(0);setClearStatus("idle")}}>
+          <div style={{display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+            <h2 id="mcp-title">MCP-logboek</h2>
+            <div style={{display:"flex",gap:10}}>
+              {callCount>0 && clearStatus!=="confirm" &&
+                <button className="danger-button" disabled={clearStatus==="busy"} onClick={()=>setClearStatus("confirm")}>Logboek wissen…</button>}
+              <button className="small-muted" onClick={()=>logDialog.current?.close()}>Sluiten</button>
+            </div>
+          </div>
+          <p>Lezen en wijzigen {share?"aan":"uit"} · {callCount.toLocaleString("nl-NL")} ontvangen MCP-aanroepen</p>
+          {clearStatus==="confirm" && <div className="danger-confirmation" role="alert">
+            <span>Het volledige MCP-logboek inclusief parameters definitief wissen? Je transacties en regels blijven behouden.</span>
+            <button className="small-muted" autoFocus onClick={()=>setClearStatus("idle")}>Annuleren</button>
+            <button className="danger-button" onClick={clearLog}>Definitief wissen</button>
+          </div>}
+          {clearStatus==="error" && <p role="alert">Het logboek kon niet worden gewist. Probeer het opnieuw.</p>}
+          <div className="mcp-scroll">
+            <table className="import-history-table">
+              <thead><tr><th>Datum en tijd ↓</th><th>MCP-tool</th><th>Parameters</th></tr></thead>
+              <tbody>{calls.map(({at,tool,args},index)=><tr key={index}>
+                <td>{new Date(at).toLocaleString("nl-NL",{dateStyle:"medium",timeStyle:"medium"})}</td>
+                <td><code>{tool}</code></td>
+                <td>{args===undefined ? <span className="muted">Niet vastgelegd in eerdere versie</span> :
+                  <pre className="mcp-args">{JSON.stringify(args,null,2)}</pre>}</td>
+              </tr>)}</tbody>
+            </table>
+            {!callCount && <p>Het MCP-logboek is leeg.</p>}
+            {calls.length<callCount && <button className="small-muted" onClick={()=>setLimit(n=>n+100)}>Meer tonen</button>}
+          </div>
+        </dialog>
+        {importHistory[0] && <ImportAlert last={importHistory[0].importedAt} open={() => setTab("importeren")} />}
+        {syncPrompt && !busy && !!bank.accounts?.length && tab!=="importeren" && (
+          <div className="notice">
+            <span>{lastSync ? "Laatste Rabobank-sync op "+importDateTime(lastSync) : "Rabobank is nog niet gesynchroniseerd."}
+              <br/>Bij handmatig verversen vraagt Cashflow je publieke IP-adres op via ipify.</span>
+            <button onClick={()=>bankAction("manual-sync")}>Nu synchroniseren</button>
+            <button onClick={()=>setSyncPrompt(false)}>Later</button>
+          </div>
+        )}
         <section className="hero">
           <div>
             <p className="eyebrow">FINANCIEEL OVERZICHT</p>
@@ -634,6 +986,8 @@ function App() {
             Trends
           </button>
         </nav>
+        {tab === "overzicht" && hydrated && lastBankImport && <SyncSummary key={lastBankImport.id} entry={lastBankImport}
+          transactions={transactions} categories={categories}/>}
         {notice && (
           <div className="notice">
             {notice}
@@ -641,6 +995,32 @@ function App() {
           </div>
         )}
         {tab === "importeren" && (
+          <>
+          {window.rabobank && <section className="panel own-accounts">
+            <p className="eyebrow">RABOBANK · VIA ENABLE BANKING</p>
+            <h2>{bank.accounts?.length ? "Gekoppeld aan Rabobank" : "Rabobank koppelen"}</h2>
+            {bank.accounts?.map(iban=><code key={iban}>{iban} </code>)}
+            {bank.until && <p>Toestemming geldig tot {importDateTime(bank.until)}</p>}
+            {lastSync && <p>Laatste synchronisatie op {importDateTime(lastSync)}</p>}
+            <p className="muted">Na toestemming haalt Cashflow direct geboekte eurotransacties op, tot 90 dagen terug. Controleer de overlap met eerdere CSV-imports.</p>
+            {(bankError || bank.error) && <p role="alert">{bankError || bank.error}</p>}
+            <div>
+              <button className="small-primary" disabled={busy || !hydrated} onClick={()=>bankAction("connect")}>
+                {bank.accounts?.length?"Toestemming vernieuwen":"Rabobank koppelen"}
+              </button>
+              {!!bank.accounts?.length && <>
+                <button className="small-secondary" disabled={busy} onClick={()=>bankAction("manual-sync")}>Nu synchroniseren</button>
+                <label><input type="checkbox" checked={automatic} onChange={e=>{
+                  setAutomatic(e.target.checked);
+                  localStorage.setItem("rabo-auto",e.target.checked?"yes":"no");
+                }}/> Elke 6 uur synchroniseren als Cashflow open is</label>
+                <p className="muted">Bij handmatig verversen vraagt Cashflow je publieke IP-adres op via ipify en stuurt het mee naar Enable Banking.</p>
+              </>}
+              {bank.ready && <button className="small-muted" disabled={busy} onClick={()=>{
+                if(window.confirm("Bankverbinding verbreken en opgeslagen sleutel verwijderen? Je transacties blijven bewaard.")) void bankAction("disconnect");
+              }}>Ontkoppelen</button>}
+            </div>
+          </section>}
           <ImportPage
             busy={busy}
             onImport={imported}
@@ -649,6 +1029,10 @@ function App() {
             onRestore={restoreBackup}
             importHistory={importHistory}
           />
+          </>
+        )}
+        {tab === "overzicht" && (
+          <OwnAccounts transactions={transactions} />
         )}
         {tab === "overzicht" && (
           <Overview
@@ -663,25 +1047,16 @@ function App() {
             setStart={(value: string) => {
               dateRangeFollowsData.current = false;
               setStart(value);
-              setDomainStart(value);
             }}
             setEnd={(value: string) => {
               dateRangeFollowsData.current = false;
               setEnd(value);
-              setDomainEnd(value);
             }}
-            setVisibleStart={(value: string) => {
-              dateRangeFollowsData.current = false;
-              setStart(value);
+            resetDateRange={() => {
+              dateRangeFollowsData.current = true;
+              setStart(domainStart);
+              setEnd(domainEnd);
             }}
-            setVisibleEnd={(value: string) => {
-              dateRangeFollowsData.current = false;
-              setEnd(value);
-            }}
-            chartCat={chartCat}
-            setChartCat={setChartCat}
-            zoom={zoom}
-            setZoom={setZoom}
             categories={categories}
             rules={rules}
             setTransactions={setTransactions}
@@ -698,6 +1073,7 @@ function App() {
             setSelected={setSelected}
             setTransactions={setTransactions}
             confirm={confirm}
+            confirmCategories={confirmCategories}
             skip={skip}
             addRule={addRule}
             bulkCat={bulkCat}
@@ -736,7 +1112,7 @@ function App() {
         )}
       </main>
       <footer>
-        Je gegevens verlaten deze browser niet. <span>Cashflow v1.0</span>
+        Je gegevens worden lokaal opgeslagen. <span>Cashflow v1.0.47</span>
       </footer>
     </div>
   );
@@ -912,6 +1288,7 @@ function Overview({
   domainEnd,
   setStart,
   setEnd,
+  resetDateRange,
   setVisibleStart,
   setVisibleEnd,
   chartCat,
@@ -923,6 +1300,22 @@ function Overview({
   setTransactions,
   openRule,
 }: any) {
+  const [quickYear, setQuickYear] = useState("");
+  const [activePeriodPreset, setActivePeriodPreset] = useState<string | null>("current-year");
+  const availableYears = useMemo(() => {
+    const dates = allTransactions
+      .map((transaction: Transaction) => transaction.date)
+      .filter((value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value));
+    if (!dates.length) return [];
+    const yearsWithData = [...new Set(dates.map((value: string) => value.slice(0, 4)))].sort();
+    const firstYear = Number(yearsWithData[0]);
+    const lastYear = Number(yearsWithData[yearsWithData.length - 1]);
+    const yearsWithDataSet = new Set(yearsWithData);
+    return Array.from({ length: lastYear - firstYear + 1 }, (_, index) => {
+      const year = String(lastYear - index);
+      return { year, hasData: yearsWithDataSet.has(year) };
+    });
+  }, [allTransactions]);
   const excludedCategoryIds = new Set(
     categories
       .filter((c: Category) => c.excludeFromSummary)
@@ -934,6 +1327,68 @@ function Overview({
   const categoryTotal = includedTransactions.reduce(
     (sum: number, t: Transaction) => sum + t.amount,
     0,
+  );
+  const selectedPeriodMonths = fractionalMonthsInRange(start, end);
+  const monthlyAverage = (amount: number) =>
+    selectedPeriodMonths ? amount / selectedPeriodMonths : 0;
+  const pieSlices = useMemo(() => {
+    const categoryById = new Map<string, Category>(
+      categories.map(
+        (category: Category): [string, Category] => [category.id, category],
+      ),
+    );
+    const byCategory = new Map<
+      string,
+      { id: string; name: string; color: string; amount: number }
+    >();
+    includedTransactions.forEach((transaction: Transaction) => {
+      if (transaction.amount >= 0) return;
+      const id = transaction.categoryId || "__uncategorized__";
+      const category = transaction.categoryId
+        ? categoryById.get(transaction.categoryId)
+        : null;
+      const current = byCategory.get(id) ?? {
+        id,
+        name: category?.name ?? "Niet gecategoriseerd",
+        color: category?.color ?? "#a6b0ab",
+        amount: 0,
+      };
+      current.amount += Math.abs(transaction.amount);
+      byCategory.set(id, current);
+    });
+    const colorByCategoryId = new Map<string, string>(
+      categories.map(
+        (category: Category, index: number): [string, string] => [
+          category.id,
+          pieChartPalette[index % pieChartPalette.length],
+        ],
+      ),
+    );
+    return [...byCategory.values()]
+      .sort((a, b) => b.amount - a.amount)
+      .map((slice) => ({
+        ...slice,
+        color: colorByCategoryId.get(slice.id) ?? "#94a3b8",
+      }));
+  }, [includedTransactions, categories]);
+  const pieTotal = pieSlices.reduce((sum, slice) => sum + slice.amount, 0);
+  const topPieSlices = pieSlices.slice(0, 10);
+  const [hoveredPieSliceId, setHoveredPieSliceId] = useState<string | null>(null);
+  const pieLegendRef = useRef<HTMLOListElement>(null);
+  const pieLegendItemsRef = useRef(new Map<string, HTMLLIElement>());
+  useEffect(() => {
+    if (!hoveredPieSliceId) return;
+    const list = pieLegendRef.current;
+    const item = pieLegendItemsRef.current.get(hoveredPieSliceId);
+    if (!list || !item) return;
+    const listBounds = list.getBoundingClientRect();
+    const itemBounds = item.getBoundingClientRect();
+    if (itemBounds.top < listBounds.top || itemBounds.bottom > listBounds.bottom) {
+      item.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [hoveredPieSliceId]);
+  const hoveredPieSlice = pieSlices.find(
+    (slice) => slice.id === hoveredPieSliceId,
   );
   const uncategorizedTotal = transactions
     .filter((t: Transaction) => !t.categoryId)
@@ -1321,6 +1776,7 @@ function Overview({
       ? chartViewWidth / 2
       : 35 + i * ((chartViewWidth - 70) / (view.length - 1));
   const [detailCategoryId, setDetailCategoryId] = useState<string | null>(null);
+  const detailPanelRef = useRef<HTMLDivElement>(null);
   const [detailSort, setDetailSort] = useState<
     "date" | "name" | "account" | "amount" | "category"
   >("date");
@@ -1337,8 +1793,6 @@ function Overview({
   const [detailSelected, setDetailSelected] = useState<string[]>([]);
   const [detailBulkCategory, setDetailBulkCategory] = useState("");
   const [detailBulkNotice, setDetailBulkNotice] = useState("");
-  const [aiQuestion, setAiQuestion] = useState("");
-  const [aiNotice, setAiNotice] = useState("");
   useEffect(() => {
     setDetailSelected([]);
     setDetailBulkNotice("");
@@ -1373,6 +1827,11 @@ function Overview({
   const detailTitle = detailIsUncategorized
     ? "Niet gecategoriseerd"
     : (detailCategory?.name ?? "Alle transacties");
+  useEffect(() => {
+    if (detailCategoryId) {
+      detailPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [detailCategoryId]);
   const detailSelectedIds = new Set(detailSelected);
   const selectedDetailTransactions = detailTransactions.filter(
     (t: Transaction) => detailSelectedIds.has(t.id),
@@ -1407,72 +1866,13 @@ function Overview({
         : `${ids.size} transacties handmatig toegewezen aan ${categories.find((c: Category) => c.id === categoryId)?.name}.`,
     );
   };
-  const askChatGpt = () => {
-    const question = aiQuestion.trim();
-    if (!question || !detailTransactions.length) return;
-    const maxContextTransactions = 500;
-    const contextTransactions = sortedDetailTransactions.slice(
-      0,
-      maxContextTransactions,
-    );
-    const categoryTotals = new Map<string, { count: number; total: number }>();
-    for (const transaction of detailTransactions) {
-      const categoryName =
-        categories.find((category: Category) => category.id === transaction.categoryId)
-          ?.name ?? "Geen categorie";
-      const current = categoryTotals.get(categoryName) ?? { count: 0, total: 0 };
-      current.count += 1;
-      current.total += transaction.amount;
-      categoryTotals.set(categoryName, current);
-    }
-    const summary = [...categoryTotals.entries()]
-      .sort(([a], [b]) => a.localeCompare(b, "nl-NL"))
-      .map(([name, value]) => `- ${name}: ${value.count} transacties, ${money.format(value.total)}`)
-      .join("\n");
-    const rows = contextTransactions
-      .map(
-        (transaction: Transaction) =>
-          `${transaction.date} | ${transaction.counterparty} | ${transaction.description} | ${money.format(transaction.amount)} | ${categories.find((category: Category) => category.id === transaction.categoryId)?.name ?? "Geen categorie"}`,
-      )
-      .join("\n");
-    const omitted = detailTransactions.length - contextTransactions.length;
-    const prompt = [
-      "Je bent mijn assistent voor persoonlijke financiële analyse. Analyseer uitsluitend de onderstaande transacties en verzin geen ontbrekende gegevens.",
-      "",
-      `Mijn vraag: ${question}`,
-      "",
-      `Periode: ${start} t/m ${end}`,
-      `Aantal transacties: ${detailTransactions.length}`,
-      `Totaalbedrag: ${money.format(detailTransactions.reduce((sum: number, transaction: Transaction) => sum + transaction.amount, 0))}`,
-      "",
-      "Samenvatting per categorie:",
-      summary || "Geen categoriegegevens.",
-      "",
-      `Transacties (maximaal ${maxContextTransactions} regels):`,
-      rows || "Geen transacties.",
-      omitted > 0
-        ? `\nLet op: ${omitted} transacties zijn niet als individuele regel opgenomen; gebruik daarvoor alleen de totalen hierboven.`
-        : "",
-      "",
-      "Geef een helder antwoord in het Nederlands en vermeld wanneer een conclusie onzeker is.",
-    ].join("\n");
-    const chatWindow = window.open("https://chatgpt.com/", "_blank");
-    void navigator.clipboard
-      .writeText(prompt)
-      .then(() => {
-        setAiNotice(
-          "De vraag en transacties staan op je klembord. Plak ze in ChatGPT.",
-        );
-      })
-      .catch(() => {
-        setAiNotice(
-          chatWindow
-            ? "ChatGPT is geopend, maar kopiëren naar het klembord lukte niet."
-            : "Kopiëren naar het klembord lukte niet.",
-        );
-      });
-  };
   const sortedDetailTransactions = [...detailTransactions].sort((a, b) => {
+    if (detailSort === "date" && a.date === b.date) {
+      const left = transactionTime(a);
+      const right = transactionTime(b);
+      if (!left || !right) return Number(!left) - Number(!right);
+      return detailDirection === "asc" ? left.localeCompare(right) : right.localeCompare(left);
+    }
     const aValue =
       detailSort === "date"
         ? a.date
@@ -1524,6 +1924,117 @@ function Overview({
       detailMax,
     ],
   );
+  const monthOptions = useMemo(() => {
+    const months: string[] = [];
+    let cursor = domainStart.slice(0, 7);
+    const lastMonth = domainEnd.slice(0, 7);
+    while (cursor <= lastMonth) {
+      months.push(cursor);
+      cursor = shiftMonths(`${cursor}-01`, 1).slice(0, 7);
+    }
+    return months;
+  }, [domainStart, domainEnd]);
+  const maxMonthIndex = Math.max(0, monthOptions.length - 1);
+  const startMonthIndex = Math.max(
+    0,
+    Math.min(maxMonthIndex, monthOptions.indexOf(start.slice(0, 7))),
+  );
+  const endMonthIndex = Math.max(
+    startMonthIndex,
+    Math.min(maxMonthIndex, monthOptions.indexOf(end.slice(0, 7))),
+  );
+  const updateStartMonth = (index: number) => {
+    const month = monthOptions[Math.min(index, endMonthIndex)];
+    if (month) {
+      setQuickYear("");
+      setActivePeriodPreset(null);
+      setStart(monthStart(month));
+    }
+  };
+  const updateEndMonth = (index: number) => {
+    const month = monthOptions[Math.max(index, startMonthIndex)];
+    if (month) {
+      setQuickYear("");
+      setActivePeriodPreset(null);
+      setEnd(monthEnd(month));
+    }
+  };
+  const selectYear = (year: string) => {
+    const yearTransactions = allTransactions
+      .filter((transaction: Transaction) => transaction.date.startsWith(`${year}-`))
+      .map((transaction: Transaction) => transaction.date)
+      .sort();
+    if (!yearTransactions.length) return;
+    setQuickYear(year);
+    setActivePeriodPreset(null);
+    setStart(monthStart(yearTransactions[0].slice(0, 7)));
+    setEnd(monthEnd(yearTransactions[yearTransactions.length - 1].slice(0, 7)));
+    setZoom(null);
+    setRestoreRange(null);
+    setFitFullRange(false);
+  };
+  const applyMonthPreset = (preset: "current-year" | "previous-year" | 1 | 3 | 6) => {
+    if (!monthOptions.length) return;
+    setQuickYear("");
+    setActivePeriodPreset(String(preset));
+
+    const latestAvailableMonth = monthOptions[maxMonthIndex];
+    const referenceDate = new Date();
+    const currentMonth = `${referenceDate.getFullYear()}-${String(referenceDate.getMonth() + 1).padStart(2, "0")}`;
+    const lastMonth = currentMonth < latestAvailableMonth ? currentMonth : latestAvailableMonth;
+    let firstMonth: string;
+    let lastSelectedMonth = lastMonth;
+
+    if (preset === "current-year") {
+      firstMonth = `${referenceDate.getFullYear()}-01`;
+    } else if (preset === "previous-year") {
+      const year = referenceDate.getFullYear() - 1;
+      firstMonth = `${year}-01`;
+      lastSelectedMonth = `${year}-12` < latestAvailableMonth ? `${year}-12` : latestAvailableMonth;
+    } else {
+      firstMonth = shiftMonths(`${lastMonth}-01`, -(preset - 1)).slice(0, 7);
+    }
+
+    const firstAvailableMonth = monthOptions[0];
+    if (firstMonth < firstAvailableMonth) firstMonth = firstAvailableMonth;
+    if (lastSelectedMonth < firstAvailableMonth) lastSelectedMonth = firstAvailableMonth;
+    if (firstMonth > lastSelectedMonth) firstMonth = lastSelectedMonth;
+
+    setStart(monthStart(firstMonth));
+    setEnd(monthEnd(lastSelectedMonth));
+    setZoom(null);
+    setRestoreRange(null);
+    setFitFullRange(false);
+  };
+  const resetMonthRange = () => {
+    setQuickYear("");
+    setActivePeriodPreset("all");
+    resetDateRange();
+  };
+  const renderPeriodPresets = () => (
+    <div className="period-presets" aria-label="Snelselectie periode">
+      <span>Snelselectie</span>
+      <button className={activePeriodPreset === "all" ? "is-active" : ""} onClick={resetMonthRange}>Alle data</button>
+      <button className={activePeriodPreset === "current-year" ? "is-active" : ""} onClick={() => applyMonthPreset("current-year")}>Huidig jaar</button>
+      <button className={activePeriodPreset === "previous-year" ? "is-active" : ""} onClick={() => applyMonthPreset("previous-year")}>Vorig jaar</button>
+      <button className={activePeriodPreset === "1" ? "is-active" : ""} onClick={() => applyMonthPreset(1)}>Laatste maand</button>
+      <button className={activePeriodPreset === "3" ? "is-active" : ""} onClick={() => applyMonthPreset(3)}>Laatste 3 maanden</button>
+      <button className={activePeriodPreset === "6" ? "is-active" : ""} onClick={() => applyMonthPreset(6)}>Laatste 6 maanden</button>
+      <select
+        className="period-year-select"
+        aria-label="Selecteer een jaar"
+        value={quickYear}
+        onChange={(event) => selectYear(event.target.value)}
+      >
+        <option value="">Selecteer jaar…</option>
+        {availableYears.map(({ year, hasData }: { year: string; hasData: boolean }) => (
+          <option key={year} value={year} disabled={!hasData}>
+            {year}{hasData ? "" : " (geen data)"}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
   return (
     <>
       <div className="metric-grid">
@@ -1535,7 +2046,105 @@ function Overview({
           tone="neutral"
         />
       </div>
-      <section className="panel chart-panel">
+      <section className="panel period-panel">
+        <div className="period-panel-head">
+          <div>
+            <p className="eyebrow">PERIODE</p>
+            <h2>Periode selecteren</h2>
+            <p className="muted">
+              Kies een periode per hele maand. De schuifregelaar loopt van de
+              eerste tot de laatste transactiemaand.
+            </p>
+          </div>
+          <div className="period-month-inputs">
+            <label>
+              Van
+              <input
+                type="month"
+                min={monthOptions[0]}
+                max={monthOptions[endMonthIndex]}
+                value={monthOptions[startMonthIndex] ?? ""}
+                disabled={!monthOptions.length}
+                onChange={(event) => {
+                  const index = monthOptions.indexOf(event.target.value);
+                  if (index >= 0) updateStartMonth(index);
+                }}
+              />
+            </label>
+            <label>
+              Tot en met
+              <input
+                type="month"
+                min={monthOptions[startMonthIndex]}
+                max={monthOptions[maxMonthIndex]}
+                value={monthOptions[endMonthIndex] ?? ""}
+                disabled={!monthOptions.length}
+                onChange={(event) => {
+                  const index = monthOptions.indexOf(event.target.value);
+                  if (index >= 0) updateEndMonth(index);
+                }}
+              />
+            </label>
+          </div>
+        </div>
+        {renderPeriodPresets()}
+        <div
+          className="month-range"
+          style={
+            {
+              "--range-start": `${maxMonthIndex ? (startMonthIndex / maxMonthIndex) * 100 : 0}%`,
+              "--range-end": `${maxMonthIndex ? (endMonthIndex / maxMonthIndex) * 100 : 100}%`,
+            } as React.CSSProperties
+          }
+        >
+          <div className="month-range-track" />
+          <input
+            className="month-range-input month-range-start"
+            type="range"
+            min={0}
+            max={maxMonthIndex}
+            value={startMonthIndex}
+            disabled={monthOptions.length < 2}
+            aria-label="Begindatum van de periode"
+            aria-valuetext={
+              monthOptions[startMonthIndex]
+                ? monthLabel(monthOptions[startMonthIndex])
+                : ""
+            }
+            onChange={(event) => updateStartMonth(Number(event.target.value))}
+          />
+          <input
+            className="month-range-input month-range-end"
+            type="range"
+            min={0}
+            max={maxMonthIndex}
+            value={endMonthIndex}
+            disabled={monthOptions.length < 2}
+            aria-label="Einddatum van de periode"
+            aria-valuetext={
+              monthOptions[endMonthIndex]
+                ? monthLabel(monthOptions[endMonthIndex])
+                : ""
+            }
+            onChange={(event) => updateEndMonth(Number(event.target.value))}
+          />
+        </div>
+        <div className="month-range-labels">
+          <span>{monthOptions[0] ? monthLabel(monthOptions[0]) : "Geen transacties"}</span>
+          <span>
+            {monthOptions[maxMonthIndex]
+              ? monthLabel(monthOptions[maxMonthIndex])
+              : ""}
+          </span>
+        </div>
+        <div className="zoom-strip">
+          <span>
+            Geselecteerde periode: {date(start)} — {date(end)}
+          </span>
+          <button onClick={resetMonthRange}>Hele periode</button>
+        </div>
+      </section>
+      <section className="panel chart-panel obsolete-chart" aria-hidden="true">
         <div className="panel-head">
           <div>
             <p className="eyebrow">UITGAVEN / MAAND</p>
@@ -1824,30 +2433,32 @@ function Overview({
               <div
                 className={`category-row category-button ${isUncategorized ? "uncategorized-row" : ""} ${detailCategoryId === (isUncategorized ? "__uncategorized__" : c.id) ? "selected" : ""}`}
                 key={isUncategorized ? "__uncategorized__" : c.id}
-                onClick={() =>
-                  setDetailCategoryId((current) => {
-                    const selectedId = isUncategorized
-                      ? "__uncategorized__"
-                      : c.id;
-                    return current === selectedId ? null : selectedId;
-                  })
-                }
+                onClick={() => {
+                  const selectedId = isUncategorized ? "__uncategorized__" : c.id;
+                  setDetailCategoryId((current) => current === selectedId ? null : selectedId);
+                }}
               >
                 <span className="dot" style={{ background: c.color }} />
                 <strong>{c.name}</strong>
                 <span className="category-count">{c.count} transacties</span>
-                <b className={c.total >= 0 ? "income" : ""}>
-                  {money.format(c.total)}
-                </b>
-                <div className="mini-bar" title={percentageLabel(categoryId)}>
+                <div className="category-amount">
+                  <b className={c.total >= 0 ? "income" : ""}>
+                    {money.format(c.total)}
+                  </b>
+                  <small>({money.format(monthlyAverage(c.total))} p/m)</small>
+                </div>
+                <div className="mini-bar">
                   <i
                     style={{
                       background: c.color,
                       width: `${Math.min(100, categoryPercentage(categoryId))}%`,
                     }}
                   />
-                  <span className="mini-bar-tooltip">
-                    {percentageLabel(categoryId)}
+                  <span className="mini-bar-percentage">
+                    {categoryPercentage(categoryId).toLocaleString("nl-NL", {
+                      minimumFractionDigits: 1,
+                      maximumFractionDigits: 1,
+                    })}%
                   </span>
                 </div>
               </div>
@@ -1855,28 +2466,146 @@ function Overview({
           })}
           <div className="category-total-row">
             <strong>Totaal</strong>
-            <b>{money.format(categoryTotal)}</b>
+            <div className="category-total-amount">
+              <b>{money.format(categoryTotal)}</b>
+              <small>({money.format(monthlyAverage(categoryTotal))} p/m)</small>
+            </div>
           </div>
         </div>
-        {
-          <div className="category-detail">
+        <section className="expense-pie" aria-labelledby="expense-pie-title">
+          <div className="expense-pie-heading">
+            <div>
+              <p className="eyebrow">
+                UITGAVEN IN DE PERIODE <span className="expense-pie-period">({date(start)} — {date(end)})</span>
+              </p>
+              <h3 id="expense-pie-title">Waar ging het meeste geld naartoe?</h3>
+              <p className="muted">
+                Alleen uitgaven tellen mee. Hover over een segment voor de
+                categorie, het bedrag en het aandeel.
+              </p>
+            </div>
+            <strong className="expense-pie-total">
+              Totaal {money.format(-pieTotal)}
+            </strong>
+          </div>
+          {pieSlices.length ? (
+            <div className="expense-pie-content">
+              <div className="expense-pie-chart">
+                <svg
+                  viewBox="0 0 240 240"
+                  role="group"
+                  aria-label="Taartdiagram van uitgaven per categorie"
+                >
+                  {(() => {
+                    let angle = -90;
+                    return pieSlices.map((slice) => {
+                      const startAngle = angle;
+                      const endAngle = angle + (slice.amount / pieTotal) * 360;
+                      angle = endAngle;
+                      const share = (slice.amount / pieTotal) * 100;
+                      const title = `${slice.name}: ${money.format(-slice.amount)} (${share.toLocaleString("nl-NL", { maximumFractionDigits: 1 })}%)`;
+                      const interaction = {
+                        fill: slice.color,
+                        className: `expense-pie-slice${hoveredPieSliceId === slice.id ? " is-hovered" : ""}`,
+                        tabIndex: 0,
+                        role: "button" as const,
+                        "aria-label": title,
+                        onMouseEnter: () => setHoveredPieSliceId(slice.id),
+                        onMouseLeave: () => setHoveredPieSliceId(null),
+                        onFocus: () => setHoveredPieSliceId(slice.id),
+                        onBlur: () => setHoveredPieSliceId(null),
+                      };
+                      return pieSlices.length === 1 ? (
+                        <circle
+                          key={slice.id}
+                          cx="120"
+                          cy="120"
+                          r="108"
+                          {...interaction}
+                        />
+                      ) : (
+                        <path
+                          key={slice.id}
+                          d={pieWedgePath(startAngle, endAngle, 108)}
+                          {...interaction}
+                        />
+                      );
+                    });
+                  })()}
+                </svg>
+              </div>
+              <div className="expense-pie-legend">
+                <div
+                  className={`expense-pie-tooltip${hoveredPieSlice ? " visible" : ""}`}
+                  role="status"
+                  aria-live="polite"
+                >
+                  {hoveredPieSlice ? (
+                    <>
+                      <span
+                        className="expense-pie-dot"
+                        style={{ background: hoveredPieSlice.color }}
+                      />
+                      <strong>{hoveredPieSlice.name}</strong>
+                      <span>{money.format(-hoveredPieSlice.amount)}</span>
+                      <small>
+                        {((hoveredPieSlice.amount / pieTotal) * 100).toLocaleString(
+                          "nl-NL",
+                          { maximumFractionDigits: 1 },
+                        )}% van de uitgaven
+                      </small>
+                    </>
+                  ) : (
+                    <span className="muted">Wijs een segment aan voor details.</span>
+                  )}
+                </div>
+                <ol ref={pieLegendRef}>
+                  {pieSlices.map((slice) => (
+                    <li
+                      key={slice.id}
+                      ref={(element) => {
+                        if (element) pieLegendItemsRef.current.set(slice.id, element);
+                        else pieLegendItemsRef.current.delete(slice.id);
+                      }}
+                      className={hoveredPieSliceId === slice.id ? "is-active" : ""}
+                      tabIndex={0}
+                      onMouseEnter={() => setHoveredPieSliceId(slice.id)}
+                      onMouseLeave={() => setHoveredPieSliceId(null)}
+                      onFocus={() => setHoveredPieSliceId(slice.id)}
+                      onBlur={() => setHoveredPieSliceId(null)}
+                    >
+                      <span
+                        className="expense-pie-dot"
+                        style={{ background: slice.color }}
+                      />
+                      <span className="expense-pie-name">{slice.name}</span>
+                      <strong>{money.format(-slice.amount)}</strong>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            </div>
+          ) : (
+            <p className="muted">Geen uitgaven in de geselecteerde periode.</p>
+          )}
+          <div className="expense-pie-presets">{renderPeriodPresets()}</div>
+        </section>
+          <div className="category-detail" ref={detailPanelRef}>
             <div className="detail-head">
               <div>
                 <p className="eyebrow">DETAILOVERZICHT</p>
-                <h3>{detailTitle}</h3>
-                <p className="muted">
-                  {detailTransactions.length} transacties binnen {start} — {end}
-                </p>
-              </div>
-              <div className="detail-sort">
-                {detailCategoryId && (
+                <div className="detail-title-row">
+                  <h3>{detailTitle}</h3>
                   <button
                     className="small-muted"
                     onClick={() => setDetailCategoryId(null)}
                   >
                     Alle categorieën
                   </button>
-                )}
+                </div>
+                <p className="muted">
+                  {detailTransactions.length} transacties binnen {start} — {end}
+                </p>
               </div>
             </div>
             <div className="overview-transaction-filters">
@@ -1904,38 +2633,6 @@ function Overview({
                 value={detailMax}
                 onChange={(e) => setDetailMax(e.target.value)}
               />
-            </div>
-            <div className="ai-question-box">
-              <label htmlFor="ai-transaction-question">
-                Vraag over deze transacties
-              </label>
-              <div className="ai-question-row">
-                <input
-                  id="ai-transaction-question"
-                  type="text"
-                  placeholder="Bijvoorbeeld: waar kan ik het meeste besparen?"
-                  value={aiQuestion}
-                  onChange={(e) => {
-                    setAiQuestion(e.target.value);
-                    setAiNotice("");
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") askChatGpt();
-                  }}
-                />
-                <button
-                  className="small-primary"
-                  disabled={!aiQuestion.trim() || !detailTransactions.length}
-                  onClick={askChatGpt}
-                >
-                  Vraag aan ChatGPT
-                </button>
-              </div>
-              <p className="muted">
-                Cashflow kopieert een samenvatting naar je klembord en opent ChatGPT.
-                Je verstuurt de vraag zelf.
-              </p>
-              {aiNotice && <p className="ai-question-notice" role="status">{aiNotice}</p>}
             </div>
             <div className="bulk detail-bulk">
               <label>
@@ -2090,7 +2787,7 @@ function Overview({
                         }
                       }}
                     />
-                    <span>{date(t.date)}</span>
+                    <span>{date(t.date)}<small style={{display:"block"}}>{transactionTime(t)}</small></span>
                     <div>
                       <strong>
                         {t.counterparty || "Onbekende tegenpartij"}
@@ -2211,7 +2908,6 @@ function Overview({
               </strong>
             </div>
           </div>
-        }
       </section>
     </>
   );
@@ -2232,6 +2928,9 @@ function YearComparison({
   const latestYear = availableYears[0] ?? String(new Date().getFullYear());
   const [year, setYear] = useState(latestYear);
   const [comparisonView, setComparisonView] = useState<"year" | "month">("year");
+  const [trendChartType, setTrendChartType] = useState<"line" | "bar">(() =>
+    localStorage.getItem("cashflow-trend-chart-type") === "bar" ? "bar" : "line",
+  );
   const [comparisonYears, setComparisonYears] = useState<string[]>([]);
   const [monthlyComparisonYear, setMonthlyComparisonYear] = useState("");
   const comparisonRef = useRef<HTMLElement>(null);
@@ -2300,7 +2999,7 @@ function YearComparison({
     {
       id: "__all__",
       name: "Alle categorieën",
-      color: "#3d8a71",
+      color: "#3b82f6",
     },
     ...summaryCategories.map((c) => ({
       id: c.id,
@@ -2405,8 +3104,8 @@ function YearComparison({
     });
     return months;
   }, [transactions]);
-  const trendAmount = (categoryId: string, selectedYear: string) => {
-    const actualAmount = Math.abs(
+  const trendActualAmount = (categoryId: string, selectedYear: string) =>
+    Math.abs(
       transactions
         .filter((t) => {
           if (!t.date.startsWith(selectedYear)) return false;
@@ -2422,6 +3121,8 @@ function YearComparison({
         })
         .reduce((sum, t) => sum + t.amount, 0),
     );
+  const trendAmount = (categoryId: string, selectedYear: string) => {
+    const actualAmount = trendActualAmount(categoryId, selectedYear);
     const availableMonths = availableMonthsByYear.get(selectedYear)?.size ?? 0;
     return availableMonths > 0 && availableMonths < 12
       ? (actualAmount / availableMonths) * 12
@@ -2604,6 +3305,14 @@ function YearComparison({
         {!trendTransactions.length && (
           <p className="muted">Geen transacties gevonden.</p>
         )}
+        <div className="trend-transaction-total">
+          <strong>Totaal</strong>
+          <strong>
+            {money.format(
+              Math.abs(trendTransactions.reduce((sum, t) => sum + t.amount, 0)),
+            )}
+          </strong>
+        </div>
       </div>
     </div>
   ) : null;
@@ -2692,6 +3401,26 @@ function YearComparison({
               Per maand
             </button>
           </div>
+          <div className="comparison-view-switch" role="group" aria-label="Grafiektype">
+            <button
+              className={trendChartType === "line" ? "active" : ""}
+              onClick={() => {
+                setTrendChartType("line");
+                localStorage.setItem("cashflow-trend-chart-type", "line");
+              }}
+            >
+              Lijn
+            </button>
+            <button
+              className={trendChartType === "bar" ? "active" : ""}
+              onClick={() => {
+                setTrendChartType("bar");
+                localStorage.setItem("cashflow-trend-chart-type", "bar");
+              }}
+            >
+              Staaf
+            </button>
+          </div>
           <button
             className="small-primary png-export-button"
             data-html2canvas-ignore="true"
@@ -2707,8 +3436,9 @@ function YearComparison({
           <p className="eyebrow">ONTWIKKELING PER JAAR</p>
           <h2>Bedragen per categorie door de jaren heen</h2>
           <p className="muted">
-            Elk punt toont het totale bedrag van één kalenderjaar. Klik op een
-            punt om de bijbehorende transacties te bekijken.
+            Elk punt toont het totaal van een kalenderjaar. Bij een onvolledig
+            jaar is dit omgerekend naar 12 maanden; de tooltip toont ook het
+            werkelijk geboekte bedrag. Klik op een punt voor de transacties.
           </p>
           <nav className="year-chart-links" aria-label="Ga naar categorie">
             {orderedTrendEntries.map((entry) => (
@@ -2722,6 +3452,31 @@ function YearComparison({
           const values = trendYears.map((selectedYear) =>
             trendAmount(entry.id, selectedYear),
           );
+          const actualValues = trendYears.map((selectedYear) =>
+            trendActualAmount(entry.id, selectedYear),
+          );
+          const monthsWithData = trendYears.map(
+            (selectedYear) => availableMonthsByYear.get(selectedYear)?.size ?? 0,
+          );
+          const outliersByYear = trendYears.map((selectedYear) =>
+            transactions
+              .filter((transaction) => {
+                if (!transaction.date.startsWith(selectedYear)) return false;
+                if (entry.id === "__all__") {
+                  return (
+                    !transaction.categoryId ||
+                    summaryCategories.some(
+                      (category) => category.id === transaction.categoryId,
+                    )
+                  );
+                }
+                return entry.id === "__uncategorized__"
+                  ? !transaction.categoryId
+                  : transaction.categoryId === entry.id;
+              })
+              .sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount))
+              .slice(0, 10),
+          );
           const averageValues = values.map((value) => value / 12);
           return (
             <React.Fragment key={`trend-${entry.id}`}>
@@ -2730,6 +3485,10 @@ function YearComparison({
                 anchorId={`year-trend-${entry.id}`}
                 years={trendYears}
                 values={values}
+                actualValues={actualValues}
+                monthsWithData={monthsWithData}
+                outliersByYear={outliersByYear}
+                chartType={trendChartType}
                 averageValues={averageValues}
                 selectedPoint={
                   trendSelection?.categoryId === entry.id
@@ -2756,7 +3515,7 @@ function YearComparison({
             <h2>Bedragen per maand</h2>
             <p className="muted">
               Bekijk het geselecteerde jaar per maand en vergelijk optioneel met één vorig jaar.
-              Klik op een maandpunt om de transacties te bekijken.
+              Klik op een maand of staaf om de transacties te bekijken.
             </p>
             <nav className="year-chart-links" aria-label="Ga naar categorie">
               {orderedTrendEntries.map((entry) => (
@@ -2802,6 +3561,7 @@ function YearComparison({
               anchorId={`month-trend-${entry.id}`}
               year={year}
               comparisonYear={monthlyComparisonYear}
+              chartType={trendChartType}
               transactions={transactions}
               categories={summaryCategories}
               onSelect={(month: string) => selectTrendMonthPoint(entry.id, month)}
@@ -2861,6 +3621,7 @@ function MonthlyCategoryChart({
   anchorId,
   year,
   comparisonYear,
+  chartType,
   transactions,
   categories,
   onSelect,
@@ -2870,6 +3631,7 @@ function MonthlyCategoryChart({
   anchorId: string;
   year: string;
   comparisonYear: string;
+  chartType: "line" | "bar";
   transactions: Transaction[];
   categories: Category[];
   onSelect: (month: string) => void;
@@ -2930,12 +3692,16 @@ function MonthlyCategoryChart({
     padding.top + chartHeight - (value / max) * chartHeight;
   const points = (series: number[]) =>
     series.map((value, index) => `${x(index)},${y(value)}`).join(" ");
+  const slotWidth = chartWidth / months.length;
+  const barWidth = comparisonYear ? (slotWidth - 2) / 2 : slotWidth - 1;
+  const barSlotLeft = (index: number) => padding.left + index * slotWidth;
+  const barCenter = (index: number) => barSlotLeft(index) + slotWidth / 2;
   const ticks = Array.from(
     { length: Math.round(max / tickStep) + 1 },
     (_, index) => max - index * tickStep,
   );
   const hoveredIndex = hoveredMonth ? months.indexOf(hoveredMonth) : -1;
-  const tooltipX = hoveredIndex < 0 ? 0 : Math.max(150, Math.min(width - 150, x(hoveredIndex)));
+  const tooltipX = hoveredIndex < 0 ? 0 : Math.max(150, Math.min(width - 150, chartType === "bar" ? barCenter(hoveredIndex) : x(hoveredIndex)));
   const tooltipY =
     hoveredIndex < 0
       ? 0
@@ -2954,11 +3720,11 @@ function MonthlyCategoryChart({
       </div>
       <div className="monthly-chart-legend">
         <span>
-          <i style={{ background: entry.color }} /> {year}
+          <i className={chartType === "bar" ? "is-bar" : ""} style={{ background: entry.color }} /> {year}
         </span>
         {comparisonYear && (
           <span>
-            <i className="monthly-chart-comparison-line" /> {comparisonYear}
+            <i className={`monthly-chart-comparison-line${chartType === "bar" ? " is-bar" : ""}`} /> {comparisonYear}
           </span>
         )}
         <span>
@@ -2992,13 +3758,13 @@ function MonthlyCategoryChart({
           y2={y(average)}
           className="monthly-average-line"
         />
-        <polyline
+        {chartType === "line" && <polyline
           points={points(values)}
           fill="none"
           stroke={entry.color}
           className="trend-line"
-        />
-        {comparisonYear && (
+        />}
+        {chartType === "line" && comparisonYear && (
           <polyline
             points={points(comparisonValues)}
             fill="none"
@@ -3008,37 +3774,75 @@ function MonthlyCategoryChart({
         )}
         {months.map((month, index) => (
           <g key={month}>
-            <circle
-              cx={x(index)}
-              cy={y(values[index])}
-              r={selectedMonth === month || hoveredMonth === month ? 7 : 5}
-              fill={entry.color}
-              className="trend-point"
-              onClick={() => onSelect(month)}
-              onMouseEnter={() => setHoveredMonth(month)}
-              onMouseLeave={() => setHoveredMonth(null)}
-              role="button"
-              tabIndex={0}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") {
-                  event.preventDefault();
-                  onSelect(month);
-                }
-              }}
-            />
-            {comparisonYear && (
+            {chartType === "line" ? (
               <circle
                 cx={x(index)}
-                cy={y(comparisonValues[index])}
-                r={hoveredMonth === month ? 6 : 4}
-                fill="#b8c9c1"
-                className="trend-point monthly-comparison-point"
+                cy={y(values[index])}
+                r={selectedMonth === month || hoveredMonth === month ? 7 : 5}
+                fill={entry.color}
+                className="trend-point"
                 onClick={() => onSelect(month)}
                 onMouseEnter={() => setHoveredMonth(month)}
                 onMouseLeave={() => setHoveredMonth(null)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    onSelect(month);
+                  }
+                }}
+              />
+            ) : (
+              <rect
+                x={comparisonYear ? barSlotLeft(index) : barSlotLeft(index) + 0.5}
+                y={y(values[index])}
+                width={barWidth}
+                height={Math.max(1, padding.top + chartHeight - y(values[index]))}
+                rx="3"
+                fill={entry.color}
+                className="trend-point monthly-bar-point"
+                onClick={() => onSelect(month)}
+                onMouseEnter={() => setHoveredMonth(month)}
+                onMouseLeave={() => setHoveredMonth(null)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    onSelect(month);
+                  }
+                }}
               />
             )}
-            <text x={x(index)} y={height - 14} textAnchor="middle">
+            {comparisonYear && (
+              chartType === "line" ? (
+                <circle
+                  cx={x(index)}
+                  cy={y(comparisonValues[index])}
+                  r={hoveredMonth === month ? 6 : 4}
+                  fill="#b8c9c1"
+                  className="trend-point monthly-comparison-point"
+                  onClick={() => onSelect(month)}
+                  onMouseEnter={() => setHoveredMonth(month)}
+                  onMouseLeave={() => setHoveredMonth(null)}
+                />
+              ) : (
+                <rect
+                  x={barSlotLeft(index) + barWidth + 1}
+                  y={y(comparisonValues[index])}
+                  width={barWidth}
+                  height={Math.max(1, padding.top + chartHeight - y(comparisonValues[index]))}
+                  rx="3"
+                  fill="#b8c9c1"
+                  className="trend-point monthly-comparison-point monthly-bar-point"
+                  onClick={() => onSelect(month)}
+                  onMouseEnter={() => setHoveredMonth(month)}
+                  onMouseLeave={() => setHoveredMonth(null)}
+                />
+              )
+            )}
+            <text x={chartType === "bar" ? barCenter(index) : x(index)} y={height - 14} textAnchor="middle">
               {month}
             </text>
           </g>
@@ -3072,6 +3876,10 @@ function YearTrendChart({
   anchorId,
   years,
   values,
+  actualValues,
+  monthsWithData,
+  outliersByYear,
+  chartType,
   averageValues,
   selectedPoint,
   onSelect,
@@ -3084,6 +3892,10 @@ function YearTrendChart({
   anchorId: string;
   years: string[];
   values: number[];
+  actualValues: number[];
+  monthsWithData: number[];
+  outliersByYear: Transaction[][];
+  chartType: "line" | "bar";
   averageValues: number[];
   selectedPoint: string | null;
   onSelect: (year: string) => void;
@@ -3121,6 +3933,10 @@ function YearTrendChart({
   const points = values
     .map((value, index) => `${x(index)},${y(value)}`)
     .join(" ");
+  const yearSlotWidth = chartWidth / Math.max(1, years.length);
+  const barWidth = Math.max(1, yearSlotWidth - 1);
+  const barSlotLeft = (index: number) => padding.left + index * yearSlotWidth;
+  const barCenter = (index: number) => barSlotLeft(index) + yearSlotWidth / 2;
   const ticks = Array.from(
     { length: Math.round(max / tickStep) + 1 },
     (_, index) => max - index * tickStep,
@@ -3130,6 +3946,7 @@ function YearTrendChart({
     <section
       id={anchorId}
       className="panel year-trend-panel"
+      onMouseLeave={() => setHoveredYear(null)}
       onDragOver={onDragOver}
       onDrop={onDrop}
     >
@@ -3152,7 +3969,7 @@ function YearTrendChart({
       </div>
       <div className="year-trend-legend">
         <span>
-          <i className="trend-legend-total" /> Totaal per jaar
+          <i className={`trend-legend-total${chartType === "bar" ? " is-bar" : ""}`} /> Totaal per jaar
         </span>
         <span className="trend-average-heading">Maandgemiddelde</span>
       </div>
@@ -3195,7 +4012,7 @@ function YearTrendChart({
               {money.format(value)}
             </text>
           ))}
-          {points && (
+          {chartType === "line" && points && (
             <polyline
               points={points}
               fill="none"
@@ -3208,70 +4025,105 @@ function YearTrendChart({
             const hovered = hoveredYear === years[index];
             return (
               <g key={years[index]}>
-                <circle
-                  cx={x(index)}
-                  cy={y(value)}
-                  r={selected || hovered ? 7 : 5}
-                  fill={entry.color}
-                  className="trend-point"
-                  onClick={() => onSelect(years[index])}
-                  onMouseEnter={() => setHoveredYear(years[index])}
-                  onMouseLeave={() => setHoveredYear(null)}
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      onSelect(years[index]);
-                    }
-                  }}
-                />
-                <text x={x(index)} y={height - 14} textAnchor="middle">
+                {chartType === "line" ? (
+                  <circle
+                    cx={x(index)}
+                    cy={y(value)}
+                    r={selected || hovered ? 7 : 5}
+                    fill={entry.color}
+                    className="trend-point"
+                    onClick={() => onSelect(years[index])}
+                    onMouseEnter={() => setHoveredYear(years[index])}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onSelect(years[index]);
+                      }
+                    }}
+                  />
+                ) : (
+                  <rect
+                    x={barSlotLeft(index)}
+                    y={y(value)}
+                    width={barWidth}
+                    height={Math.max(1, padding.top + chartHeight - y(value))}
+                    rx="4"
+                    fill={entry.color}
+                    className="trend-point trend-bar-point"
+                    onClick={() => onSelect(years[index])}
+                    onMouseEnter={() => setHoveredYear(years[index])}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onSelect(years[index]);
+                      }
+                    }}
+                  />
+                )}
+                <text x={chartType === "bar" ? barCenter(index) : x(index)} y={height - 14} textAnchor="middle">
                   {years[index]}
                 </text>
               </g>
             );
           })}
-          {hoveredYear && (
-            <g className="year-trend-tooltip" pointerEvents="none">
-              {(() => {
-                const index = years.indexOf(hoveredYear);
-                const tooltipX = Math.max(
-                  padding.left + 90,
-                  Math.min(width - padding.right - 90, x(index)),
-                );
-                const pointY = y(values[index]);
-                const tooltipY = Math.min(
-                  height - padding.bottom - 54,
-                  Math.max(6, pointY < 78 ? pointY + 16 : pointY - 60),
-                );
-                return (
-                  <>
-                    <rect
-                      x={tooltipX - 90}
-                      y={tooltipY}
-                      width="180"
-                      height="48"
-                      rx="5"
-                    />
-                    <text x={tooltipX} y={tooltipY + 15} textAnchor="middle">
-                      {hoveredYear}
-                    </text>
-                    <text x={tooltipX} y={tooltipY + 31} textAnchor="middle">
-                      Jaar: {money.format(values[index])}
-                    </text>
-                    <text x={tooltipX} y={tooltipY + 45} textAnchor="middle">
-                      Gem. p/m: {money.format(averageValues[index])}
-                    </text>
-                  </>
-                );
-              })()}
-            </g>
-          )}
         </svg>
       ) : (
         <p className="muted">Geen jaarlijkse gegevens beschikbaar.</p>
       )}
+      {hoveredYear && (() => {
+        const index = years.indexOf(hoveredYear);
+        const showActual =
+          hoveredYear === String(new Date().getFullYear()) &&
+          monthsWithData[index] < 12;
+        const outliers = outliersByYear[index] ?? [];
+        return (
+          <div
+            className="year-trend-tooltip-card"
+            aria-live="polite"
+          >
+            <div className="year-trend-tooltip-summary">
+              <strong>
+                {monthsWithData[index] < 12
+                  ? `${hoveredYear} · ${monthsWithData[index]} mnd data`
+                  : hoveredYear}
+              </strong>
+              {showActual ? (
+                <span>
+                  Werkelijk: {money.format(actualValues[index])} · Jaarprognose: {money.format(values[index])}
+                </span>
+              ) : (
+                <span>Jaar: {money.format(values[index])}</span>
+              )}
+              <span>Gem. p/m: {money.format(averageValues[index])}</span>
+            </div>
+            {outliers.length > 0 && (
+              <div className="year-trend-outlier-list">
+                <strong className="year-trend-outlier-heading">Grootste transacties</strong>
+                {outliers.map((transaction) => (
+                  <div className="year-trend-outlier-row" key={transaction.id}>
+                    <span className="year-trend-outlier-date">
+                      {transaction.date.slice(8, 10)}-{transaction.date.slice(5, 7)}
+                    </span>
+                    <span className="year-trend-outlier-counterparty" title={transaction.counterparty}>
+                      {transaction.counterparty || "Onbekende tegenrekening"}
+                    </span>
+                    <span className="year-trend-outlier-description" title={transaction.description}>
+                      {transaction.description || "Geen omschrijving"}
+                    </span>
+                    <strong className="year-trend-outlier-amount">
+                      {money.format(transaction.amount)}
+                    </strong>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
       <a className="year-chart-up" href="#year-comparison-top">
         ↑ Naar categorieën
       </a>
@@ -3847,12 +4699,16 @@ function Review({
   setSelected,
   setTransactions,
   confirm,
+  confirmCategories,
   addRule,
   bulkCat,
   setBulkCat,
   applyBulk,
 }: any) {
   const [page, setPage] = useState(0);
+  const [categoryDrafts, setCategoryDrafts] = useState<Record<string, string>>(
+    {},
+  );
   const [sortField, setSortField] = useState<
     "date" | "name" | "account" | "amount" | "category"
   >("date");
@@ -4050,6 +4906,18 @@ function Review({
     (sum: number, t: Transaction) => sum + t.amount,
     0,
   );
+  const filledCategoryAssignments: Record<string, string> = {};
+  pending.forEach((t: Transaction) => {
+    const categoryId =
+      categoryDrafts[t.id] ?? t.suggestedCategoryId ?? "";
+    if (
+      categoryId &&
+      categoryId !== "__uncategorized__" &&
+      categories.some((category: Category) => category.id === categoryId)
+    ) {
+      filledCategoryAssignments[t.id] = categoryId;
+    }
+  });
   return (
     <section className="panel review-panel">
       <div className="panel-head">
@@ -4244,6 +5112,15 @@ function Review({
               </button>
             </>
           )}
+          <button
+            className="small-primary"
+            disabled={Object.keys(filledCategoryAssignments).length === 0}
+            onClick={() => confirmCategories(filledCategoryAssignments)}
+            title="Sla alle ingevulde categorieën op, ook op andere pagina’s"
+          >
+            Ingevulde categorieën opslaan (
+            {Object.keys(filledCategoryAssignments).length})
+          </button>
         </div>
       )}
       {sortedMatches.length > MAX_VISIBLE_RESULTS && (
@@ -4384,6 +5261,12 @@ function Review({
               recentCategoryIds={recentCategoryIds}
               onCategorySelected={rememberCategory}
               confirm={confirm}
+              categoryValue={
+                categoryDrafts[t.id] ?? t.suggestedCategoryId ?? ""
+              }
+              onCategoryDraft={(id: string, categoryId: string) =>
+                setCategoryDrafts((drafts) => ({ ...drafts, [id]: categoryId }))
+              }
               addRule={addRule}
             />
           ))}
@@ -4426,9 +5309,13 @@ function TransactionRow({
   recentCategoryIds,
   onCategorySelected,
   confirm,
+  categoryValue,
+  onCategoryDraft,
   addRule,
 }: any) {
-  const [cat, setCat] = useState(t.suggestedCategoryId || "");
+  const [cat, setCat] = useState(
+    categoryValue ?? t.suggestedCategoryId ?? "",
+  );
   const [noteDraft, setNoteDraft] = useState(t.note || "");
   const recentCategories = recentCategoryIds
     .map((id: string) => categories.find((c: Category) => c.id === id))
@@ -4511,6 +5398,7 @@ function TransactionRow({
           value={cat}
           onChange={(e) => {
             setCat(e.target.value);
+            onCategoryDraft?.(t.id, e.target.value);
             if (e.target.value) onCategorySelected(e.target.value);
           }}
         >
@@ -5721,3 +6609,118 @@ createRoot(document.getElementById("root")!).render(
     <App />
   </React.StrictMode>,
 );
+
+function ImportAlert({last, open}: {last: string; open: () => void}) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const elapsed = now - Date.parse(last);
+  if (!(elapsed > 10 * 86400000)) return null;
+  return (
+    <div role="alert" className="import-alert">
+      <div>Al meer dan 10 dagen geen transacties geïmporteerd.
+        <div>Laatste import op {importDateTime(last)}</div>
+      </div>
+      <button className="small-secondary" onClick={open}>Nu importeren</button>
+    </div>
+  );
+}
+
+function OwnAccounts({transactions}: {transactions: Transaction[]}) {
+  const storageKey = "cashflow-own-accounts";
+  const [labels, setLabels] = useState<Record<string,string>>(() =>
+    JSON.parse(localStorage.getItem(storageKey) || "{}"));
+  const [feedback, setFeedback] = useState("");
+  const accounts = useMemo(() => {
+    const found = new Map<string,string>();
+    for (const {raw} of transactions) {
+      const iban = (raw?.["IBAN/BBAN"] || raw?.IBAN || "").replace(/\s/g,"").toUpperCase();
+      if (iban) found.set(iban, raw["Naam rekeninghouder"] || (iban.startsWith("NL") && iban.slice(4,8) === "NNBA" ? "Nationale-Nederlanden" : iban.includes("RABO") ? "Rabobank" : "Eigen rekening"));
+    }
+    return found;
+  }, [transactions]);
+  const ignoredKey = "cashflow-ignored-nn-accounts";
+  const [ignored, setIgnored] = useState<string[]>(() =>
+    JSON.parse(localStorage.getItem(ignoredKey) || "[]"));
+  const ignoreAccount = (iban: string) => {
+    const next = [...ignored, iban];
+    localStorage.setItem(ignoredKey, JSON.stringify(next));
+    setIgnored(next);
+    setFeedback("Suggestie genegeerd. Je kunt deze rekening later handmatig toevoegen.");
+  };
+  const nnCandidates = useMemo(() => {
+    const candidates = new Set<string>();
+    for (const t of transactions) {
+      const iban = (t.counterpartyIban || "").replace(/\s/g,"").toUpperCase();
+      if (/^NL\d{2}NNBA\d{10}$/.test(iban)) candidates.add(iban);
+    }
+    return [...candidates];
+  }, [transactions]);
+  const missingNN = transactions.some(t => t.raw?.bron === "Nationale-Nederlanden PDF") &&
+    ![...accounts.keys(), ...Object.keys(labels)].some(iban => iban.slice(4,8) === "NNBA");
+  const save = (next: Record<string,string>) => {
+    localStorage.setItem(storageKey, JSON.stringify(next));
+    setLabels(next);
+    setFeedback("");
+  };
+  const copy = async (value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setFeedback(label + " gekopieerd");
+    } catch {
+      setFeedback("Kopiëren mislukt. Selecteer de tekst en gebruik ⌘C.");
+    }
+  };
+  return (
+    <section className="panel own-accounts">
+      <strong>Eigen rekeningen</strong>
+      {missingNN && <aside>
+        <p><strong>Nationale-Nederlanden</strong> · Eigen IBAN ontbreekt. Importeer een NN-afschrift opnieuw of voeg de rekening hieronder toe.</p>
+        {nnCandidates.filter(iban => !ignored.includes(iban)).map(iban => <p key={iban}>
+          Is deze tegenrekening van jou? <code>{iban}</code>{" "}
+          <button className="small-secondary" onClick={() => save({...labels, [iban]: "Nationale-Nederlanden"})}>
+            Ja, toevoegen
+          </button>{" "}
+          <button className="small-secondary" onClick={() => ignoreAccount(iban)}>
+            Nee, negeren
+          </button>
+        </p>)}
+      </aside>}
+      {Array.from(new Set([...accounts.keys(), ...Object.keys(labels)])).map(iban => {
+        const description = labels[iban] ?? accounts.get(iban) ?? "";
+        return <div key={iban}>
+          <code>{iban}</code>
+          <button className="small-secondary" onClick={() => copy(iban,"IBAN")}>Kopieer IBAN</button>
+          <input aria-label={"Omschrijving " + iban} placeholder="Eigen omschrijving" value={description}
+            onChange={e => save({...labels, [iban]: e.target.value})} />
+          <button className="small-secondary" disabled={!description.trim()} onClick={() => copy(description,"Omschrijving")}>Kopieer omschrijving</button>
+          <button className="small-primary" onClick={() => copy([iban,description].join(" ").trim(),"Rekeninggegevens")}>Kopieer beide</button>
+          {!accounts.has(iban) && <button className="small-secondary" onClick={() => {
+            const next = {...labels};
+            delete next[iban];
+            save(next);
+          }}>Verwijder</button>}
+        </div>;
+      })}
+      <details>
+        <summary>Rekening toevoegen</summary>
+        <form onSubmit={e => {
+          e.preventDefault();
+          const form = new FormData(e.currentTarget);
+          const iban = String(form.get("iban")).replace(/\s/g,"").toUpperCase();
+          if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(iban)) return setFeedback("Vul een geldig IBAN in.");
+          if (accounts.has(iban) || iban in labels) return setFeedback("Deze rekening staat al in de lijst.");
+          save({...labels,[iban]: String(form.get("description")).trim()});
+          e.currentTarget.reset();
+        }}>
+          <input name="iban" placeholder="Eigen IBAN" required />
+          <input name="description" placeholder="Omschrijving" required />
+          <button className="small-primary">Toevoegen</button>
+        </form>
+      </details>
+      <span role="status">{feedback}</span>
+    </section>
+  );
+}

@@ -13,3 +13,7 @@ tmp/
 .env
 .env.*
 !.env.example
+
+# Bank credentials
+*.pem
+*.enc

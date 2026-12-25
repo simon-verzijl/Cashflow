@@ -8,8 +8,8 @@ The Mac app stores these records locally in its application profile. They remain
 
 ## When information leaves the Mac
 
-- The planned Enable Banking connection is for reading transactions from accounts the owner authorises. If enabled, the bank and Enable Banking process the authorisation and account data. Access can be revoked via [Enable Banking](https://enablebanking.com/data-sharing-consents/).
-- Codex access is enabled by default in the Mac app from v1.0.34. While enabled, local processes running as the same user can query transaction details and import history. Codex may send results to the AI provider. Turn off **Toegang voor Codex** in the header to stop access. Cashflow remembers this setting.
-- **Vraag aan ChatGPT** copies a summary to the clipboard and opens ChatGPT. The user decides whether to paste and submit it.
+- The bank and Enable Banking process authorisation and account data for linked accounts. Access can be revoked via [Enable Banking](https://enablebanking.com/data-sharing-consents/).
+- When you click “Nu synchroniseren”, Cashflow contacts [ipify](https://www.ipify.org/) to determine your public IP address. Cashflow sends no bank data to ipify. It supplies your IP address and app user agent to Enable Banking for the manual request. Scheduled synchronisation does not contact ipify.
+- MCP access enables reading and editing by local processes running as your user. Codex may send data to the AI provider. The Mac app records tool names and timestamps locally in mcp-calls.jsonl. From v1.0.44 this includes full request parameters (potentially search terms, account numbers and transaction IDs) in plain text, excluding response data.
 - Loading fonts from Google Fonts may share network information such as the IP address with Google.
 
