@@ -9,12 +9,13 @@ import React, {
   useState,
 } from "react";
 import { createRoot } from "react-dom/client";
-import html2canvas from "html2canvas";
 import "./styles.css";
 import "./extra.css";
+import { compareExpenses, type ComparisonMode } from "./comparison";
+import "./comparison.css";
+import { Insights, InsightSummary, useInsights } from "./InsightsPanel";
 import { defaultCategories } from "./data";
 import { decodeBankCsv, parseRaboCsv } from "./csv";
-import { parseNnPdf } from "./nnPdf";
 import {
   isValidPattern,
   matchingRule,
@@ -249,9 +250,11 @@ function App() {
     | "regels"
     | "categorieen"
     | "jaarvergelijking"
+    | "inzichten"
     | "importeren"
   >("overzicht");
   const [busy, setBusy] = useState(false);
+  const analysis = useInsights(transactions, categories);
   const [importHistory, setImportHistory] = useState<ImportHistoryEntry[]>([]);
   const lastBankImport=importHistory.find(entry=>entry.source==="Rabobank API");
   const [notice, setNotice] = useState("");
@@ -368,7 +371,7 @@ function App() {
       )
         throw new Error("Ongeldig backupbestand");
       const confirmed = window.confirm(
-        "Weet je zeker dat je de huidige transacties, categorieën en automatische regels wilt overschrijven met deze backup?",
+        "Weet je zeker dat je de huidige transacties, categorieën, maandbudgetten en automatische regels wilt overschrijven met deze backup?",
       );
       if (!confirmed) {
         setNotice("Herstellen geannuleerd. Je huidige data is niet gewijzigd.");
@@ -648,7 +651,7 @@ function App() {
       const bytes = await file.arrayBuffer();
       const isPdf = file.name.toLowerCase().endsWith(".pdf");
       const parsed = isPdf
-        ? await parseNnPdf(bytes)
+        ? await (await import("./nnPdf")).parseNnPdf(bytes)
         : parseRaboCsv(decodeBankCsv(bytes));
 
       const importedDates = parsed.map((t) => t.date).sort();
@@ -867,7 +870,7 @@ function App() {
           title="Naar overzicht"
         >
           <span className="brand-mark">↗</span>
-          <span>Cashflow v1.0.47</span>
+          <span>Cashflow v1.0.50</span>
         </button>
         {window.cashflowAccess && (
           <div className="mcp-control">
@@ -932,7 +935,13 @@ function App() {
             <button onClick={()=>setSyncPrompt(false)}>Later</button>
           </div>
         )}
-        <section className="hero">
+        {transactions.length > 0 ? (
+          <div className="ledger-status">
+            <h1>Financieel overzicht</h1>
+            <span>{transactions.length.toLocaleString("nl-NL")} transacties</span>
+            {pending.length ? <button className="small-muted" onClick={() => setTab("review")}>{pending.length} te beoordelen →</button> : <span>Alles verwerkt</span>}
+          </div>
+        ) : <section className="hero">
           <div>
             <p className="eyebrow">FINANCIEEL OVERZICHT</p>
             <h1>
@@ -952,7 +961,7 @@ function App() {
                 : "Alles verwerkt"}
             </small>
           </div>
-        </section>
+        </section>}
         <nav className="tabs">
           <button
             className={tab === "overzicht" ? "active" : ""}
@@ -978,6 +987,9 @@ function App() {
             onClick={() => setTab("categorieen")}
           >
             Categorieën
+          </button>
+          <button className={tab === "inzichten" ? "active" : ""} onClick={() => setTab("inzichten")}>
+            Inzichten
           </button>
           <button
             className={tab === "jaarvergelijking" ? "active" : ""}
@@ -1031,8 +1043,14 @@ function App() {
           />
           </>
         )}
-        {tab === "overzicht" && (
+        {tab === "overzicht" && <>
+          <InsightSummary data={analysis} open={() => setTab("inzichten")} />
           <OwnAccounts transactions={transactions} />
+        </>}
+        {tab === "inzichten" && hydrated && (
+          <Insights data={analysis} save={(id, value) => setCategories(rows => rows.map(c =>
+            c.id === id ? {...c, monthlyBudgetCents: value} : c
+          ))}/>
         )}
         {tab === "overzicht" && (
           <Overview
@@ -1112,7 +1130,7 @@ function App() {
         )}
       </main>
       <footer>
-        Je gegevens worden lokaal opgeslagen. <span>Cashflow v1.0.47</span>
+        Je gegevens worden lokaal opgeslagen. <span>Cashflow v1.0.50</span>
       </footer>
     </div>
   );
@@ -1207,7 +1225,7 @@ function ImportPage({
           <p className="eyebrow">ALLE LOKALE DATA</p>
           <h3>Backup en herstel</h3>
           <p className="muted">
-            Maak een backup van transacties, categorieën en automatische regels,
+            Maak een backup van transacties, categorieën, maandbudgetten en automatische regels,
             of herstel eerder geëxporteerde data.
           </p>
         </div>
@@ -1790,13 +1808,20 @@ function Overview({
   const [detailQuery, setDetailQuery] = useState("");
   const [detailMin, setDetailMin] = useState("");
   const [detailMax, setDetailMax] = useState("");
+  const [flow, setFlow] = useState("all");
+  function clearFilters() {
+    setFlow("all");
+    setDetailQuery("");
+    setDetailMin("");
+    setDetailMax("");
+  }
   const [detailSelected, setDetailSelected] = useState<string[]>([]);
   const [detailBulkCategory, setDetailBulkCategory] = useState("");
   const [detailBulkNotice, setDetailBulkNotice] = useState("");
   useEffect(() => {
     setDetailSelected([]);
     setDetailBulkNotice("");
-  }, [detailCategoryId, detailQuery, detailMin, detailMax, start, end]);
+  }, [detailCategoryId, detailQuery, detailMin, detailMax, flow, start, end]);
   const parseDetailAmount = (value: string) => {
     if (!value.trim()) return null;
     const amount = Number(value.replace(",", "."));
@@ -1817,6 +1842,7 @@ function Overview({
       : transactions;
   const detailTransactions = categoryTransactions.filter(
     (t: Transaction) =>
+      (flow === "all" || (flow === "out" ? t.amount < 0 : t.amount > 0)) &&
       matchesSearchTerms(
         `${t.counterparty} ${t.description} ${t.counterpartyIban}`,
         detailQuery,
@@ -1824,6 +1850,7 @@ function Overview({
       (lower === null || Math.abs(t.amount) >= lower) &&
       (upper === null || Math.abs(t.amount) <= upper),
   );
+  const detailTotal = detailTransactions.reduce((sum: number, t: Transaction) => sum + t.amount, 0);
   const detailTitle = detailIsUncategorized
     ? "Niet gecategoriseerd"
     : (detailCategory?.name ?? "Alle transacties");
@@ -1922,6 +1949,7 @@ function Overview({
       detailQuery,
       detailMin,
       detailMax,
+      flow,
     ],
   );
   const monthOptions = useMemo(() => {
@@ -2144,6 +2172,15 @@ function Overview({
           <button onClick={resetMonthRange}>Hele periode</button>
         </div>
       </section>
+      {start && end && start <= end && allTransactions.length > 0 && (
+        <ExpenseComparison transactions={allTransactions} categories={categories} start={start} end={end}
+          openCategory={id => {
+            clearFilters();
+            setDetailPage(0);
+            setDetailCategoryId(id);
+            if (id === detailCategoryId) detailPanelRef.current?.scrollIntoView({behavior: "smooth", block: "start"});
+          }} />
+      )}
       <section className="panel chart-panel obsolete-chart" aria-hidden="true">
         <div className="panel-head">
           <div>
@@ -2604,9 +2641,15 @@ function Overview({
                   </button>
                 </div>
                 <p className="muted">
-                  {detailTransactions.length} transacties binnen {start} — {end}
+                  {detailTransactions.length} {detailTransactions.length === 1 ? "transactie" : "transacties"} binnen {date(start)} — {date(end)} · Totaal {money.format(detailTotal)}
                 </p>
               </div>
+            </div>
+            <div className="flow-controls" role="group" aria-label="Transactierichting">
+              {Object.entries({all: "Alles", out: "Afgeschreven", in: "Bijgeschreven"}).map(([id, label]) =>
+                <button key={id} aria-pressed={flow === id} onClick={() => setFlow(id)}>{label}</button>)}
+              {(detailQuery || detailMin || detailMax || flow !== "all") &&
+                <button onClick={clearFilters}>Filters wissen ×</button>}
             </div>
             <div className="overview-transaction-filters">
               <input
@@ -2899,12 +2942,7 @@ function Overview({
             <div className="overall-total">
               <span>Totaal gevonden transacties (alle pagina's)</span>
               <strong>
-                {money.format(
-                  detailTransactions.reduce(
-                    (sum: number, t: Transaction) => sum + t.amount,
-                    0,
-                  ),
-                )}
+                {money.format(detailTotal)}
               </strong>
             </div>
           </div>
@@ -2940,6 +2978,7 @@ function YearComparison({
     setExportingPng(true);
     await new Promise((resolve) => requestAnimationFrame(resolve));
     try {
+      const {default: html2canvas} = await import("html2canvas");
       const canvas = await html2canvas(comparisonRef.current, {
         backgroundColor: "#f6f8f5",
         scale: 2,
@@ -4297,6 +4336,63 @@ function YearCategoryChart({
       </div>
     </section>
   );
+}
+
+function ExpenseComparison({transactions, categories, start, end, openCategory}: {
+  transactions: Transaction[]; categories: Category[]; start: string; end: string;
+  openCategory: (id: string) => void;
+}) {
+  const [mode, setMode] = useState<ComparisonMode>("year");
+  const [expanded, setExpanded] = useState(false);
+  const now = new Date();
+  const today = iso(new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())));
+  const until = start <= today && today < end ? today : end;
+  const result = useMemo(() => compareExpenses(transactions, categories, start, until, mode),
+    [transactions, categories, start, until, mode]);
+  const {from, to, currentTotal, priorTotal, rows, earliest} = result;
+  const delta = currentTotal - priorTotal;
+  const eur = (cents: number) => money.format(cents / 100);
+  const change = (value: number) => eur(Math.abs(value)) + (value > 0 ? " meer" : " minder");
+  const percent = new Intl.NumberFormat("nl-NL", {style: "percent", maximumFractionDigits: 1});
+  const scale = rows.reduce((max, r) => Math.max(max, r.current, r.prior), 1);
+  return <section className="panel spending-diff" aria-label="Uitgaven vergelijken">
+    <div className="diff-heading">
+      <div>
+        <p className="eyebrow">NETTO-UITGAVEN PER CATEGORIE</p>
+        <h2>{!result.hasCurrent || !result.hasPrior ? "Uitgaven vergelijken" :
+          delta === 0 ? "Evenveel uitgegeven" : change(delta) + " uitgegeven"}</h2>
+      </div>
+      <select aria-label="Vergelijk uitgaven met" value={mode} onChange={e => setMode(e.target.value as ComparisonMode)}>
+        <option value="year">Zelfde periode vorig jaar</option>
+        <option value="previous">Vorige periode</option>
+      </select>
+    </div>
+    <div className="diff-key">
+      <span>{date(start)} – {date(until)} <b>{result.hasCurrent ? eur(currentTotal) : "Geen gegevens"}</b></span>
+      <span>{date(from)} – {date(to)} <b>{result.hasPrior ? eur(priorTotal) : "Geen gegevens"}</b></span>
+    </div>
+    {result.hasPrior && earliest > from && <p>Let op, je historie begint op {date(earliest)}. De vergelijking kan onvolledig zijn.</p>}
+    {to >= start && <p>De periodes overlappen. Kies ‘Vorige periode’ voor een vergelijking zonder overlap.</p>}
+    {result.hasCurrent && result.hasPrior && <>
+      {rows.length > 0 ? <p className="muted">Grootste verschillen eerst. Klik voor de transacties in je selectie. Terugbetalingen verlagen de uitgaven per categorie.</p>
+        : <p>Geen verschillen per categorie.</p>}
+      {(expanded ? rows : rows.slice(0, 5)).map(r =>
+        <button className="diff-row" key={r.id} onClick={() => openCategory(r.id)}>
+          <strong>{r.name}</strong>
+          <span className="diff-bars" aria-hidden="true">
+            <i style={{width: r.current / scale * 100 + "%"}} />
+            <i style={{width: r.prior / scale * 100 + "%"}} />
+          </span>
+          <span className="diff-values">{eur(r.current)}<small>{eur(r.prior)}</small></span>
+          <span className={r.delta > 0 ? "diff-rise" : "diff-fall"}>{change(r.delta)}
+            <small>{r.prior ? percent.format(r.delta / r.prior) : "Nieuw in deze vergelijking"}</small>
+          </span>
+        </button>)}
+      {rows.length > 5 && <button className="small-muted" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        {expanded ? "Toon top 5" : "Alle verschillen (" + rows.length + ")"}
+      </button>}
+    </>}
+  </section>;
 }
 
 function Metric({ label, value, tone }: any) {

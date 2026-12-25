@@ -5,7 +5,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
-const server = new McpServer({ name: "cashflow", version: "1.0.47" });
+const server = new McpServer({ name: "cashflow", version: "1.0.50" });
 const socketPath = path.join(os.homedir(), "Library", "Application Support", "Cashflow-MCP", "app.sock");
 function read(tool, args) {
   return new Promise((resolve, reject) => {

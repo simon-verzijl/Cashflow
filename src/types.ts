@@ -21,6 +21,7 @@ export interface Transaction {
 }
 
 export interface Category {
+  monthlyBudgetCents?: number;
   id: string;
   name: string;
   color: string;

@@ -1,7 +1,7 @@
 {
   "name": "cashflow-nl",
   "private": true,
-  "version": "1.0.47",
+  "version": "1.0.50",
   "description": "Lokale financiële administratie voor banktransacties.",
   "author": "Cashflow",
   "type": "module",

@@ -1,0 +1,52 @@
+.ledger-status, .diff-heading, .diff-key, .flow-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.ledger-status { font-size: 14px; margin-bottom: 18px; }
+.ledger-status h1 { margin: 0 auto 0 0; font-size: 26px; letter-spacing: -.04em; }
+.diff-heading { justify-content: space-between; }
+.diff-heading h2 { margin: 0; }
+.diff-heading select { width: auto; max-width: 100%; padding: 9px 26px 9px 12px; border-radius: 7px; }
+.diff-key { margin: 18px 0; gap: 10px 24px; font-size: 14px; }
+.diff-key span::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 7px; border-radius: 3px; }
+.diff-key b { margin-left: 6px; white-space: nowrap; }
+.diff-row {
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(0,1fr) minmax(0,1.6fr) minmax(135px, .75fr) minmax(190px, 1fr);
+  gap: 16px;
+  align-items: center;
+  background: transparent;
+  border: none;
+  border-top: 1px solid var(--line);
+  padding: 10px 6px;
+  color: var(--ink);
+  text-align: right;
+  font: inherit;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+.diff-row strong { text-align: left; overflow-wrap: anywhere; }
+.diff-row:hover, .diff-row:focus-visible { background: color-mix(in srgb, #3882ff 10%, transparent); }
+.diff-row small { display: block; font-size: 13px; color: var(--muted); font-weight: normal; }
+.diff-bars { display: grid; gap: 4px; }
+.diff-bars i { height: 8px; border-radius: 0 3px 3px 0; }
+.diff-bars i:first-child, .diff-key span:first-child::before { background: #3982fa; }
+.diff-bars i:last-child, .diff-key span:last-child::before { background: #91a6c4; }
+.diff-rise, .diff-fall { font-weight: bold; }
+.diff-rise { color: #a63e0e; }
+.diff-fall { color: #185cc2; }
+.dark-mode .diff-rise { color: #ffb585; }
+.dark-mode .diff-fall { color: #84baff; }
+.spending-diff .small-muted { margin-top: 12px; }
+.flow-controls { gap: 6px; margin: 12px 0; }
+.flow-controls button { border-radius: 18px; padding: 6px 12px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer; }
+.flow-controls [aria-pressed=true] { border-color: #3982fa; background: color-mix(in srgb, #3982fa 16%, transparent); }
+@media (max-width: 800px) {
+  .diff-row { grid-template-columns: 1fr 1fr; gap: 7px; padding: 12px 0; }
+  .diff-row strong, .diff-bars { grid-column: 1 / -1; }
+  .diff-values { text-align: left; }
+}
